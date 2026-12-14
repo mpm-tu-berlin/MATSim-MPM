@@ -1033,9 +1033,27 @@ def build_osmid_index_for_detailed(gdf_edges_detailed: gpd.GeoDataFrame,
     """
     idx_any = defaultdict(list)              # osmid -> [row_idx]
     idx_rev = defaultdict(list)              # (osmid, rev_bool) -> [row_idx]
+    idx_pair = defaultdict(list)             # ((x0,y0),(x1,y1)) -> [(row_idx, osmid, rev_bool)]
+    node_xy = {}                             # (x,y) -> Knoten-ID (aus u/v der Detailsegmente)
     has_rev = reversed_col in gdf_edges_detailed.columns
 
     for i, row in gdf_edges_detailed.iterrows():
+        # Koordinatenpaar-Index (nur echte 2-Punkt-Segmente; s. get_pair_detailed_sequence)
+        try:
+            cs = list(row.geometry.coords)
+            if len(cs) == 2:
+                a, b = _xy5(cs[0]), _xy5(cs[1])
+                ids = _osmid_list(row.get('osmid', ''))
+                idx_pair[(a, b)].append(
+                    (i, ids[0] if ids else None,
+                     _maybe_bool(row.get(reversed_col)) if has_rev else None))
+                for xy, nid in ((a, row.get('u')), (b, row.get('v'))):
+                    try:
+                        node_xy.setdefault(xy, int(nid))
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            pass
         # collect OSMIDs for this detailed edge row
         for osmid in str(row.get('osmid', '')).strip('[]').replace(' ', '').split(','):
             if not osmid:
@@ -1052,7 +1070,148 @@ def build_osmid_index_for_detailed(gdf_edges_detailed: gpd.GeoDataFrame,
                 if rev is not None:
                     idx_rev[(osm, rev)].append(i)
 
-    return {"any": idx_any, "rev": idx_rev, "has_rev": has_rev}
+    return {"any": idx_any, "rev": idx_rev, "has_rev": has_rev,
+            "pair": idx_pair, "node_xy": node_xy}
+
+
+def _xy5(pt):
+    """Koordinate auf 5 Nachkommastellen (Rundung wie in Skript 01)."""
+    return (round(float(pt[0]), 5), round(float(pt[1]), 5))
+
+
+# Statistik der Kettenbildung (wird am Ende von short_edges ausgegeben)
+_SEQ_STATS = defaultdict(int)
+# Luecken (Paare ohne Detailsegment) werden nur aufgefuellt, wenn sie zusammen
+# hoechstens diesen Anteil der Kantenlaenge ausmachen; sonst gilt die Kante als
+# nicht per Paarabgleich aufloesbar.
+PAIR_MAX_GAP_SHARE = 0.10
+
+
+def get_pair_detailed_sequence(edge, gdf_edges_detailed, osmid_index):
+    """Detail-Sequenz einer simplified-Kante per KOORDINATENPAAR-Abgleich.
+
+    Die Geometrie einer simplified-Kante (osmnx) ist die Kette der Detailknoten
+    von u nach v; jedes Paar aufeinanderfolgender Koordinaten entspricht genau
+    einem gerichteten Detailsegment. Der Abgleich braucht daher weder OSMID noch
+    'reversed' (beide in OSM/osmnx nicht verlaesslich) und ist immun gegen
+    Duplikate in der sortierten Detaildatei. OSMID/'reversed' dienen nur noch als
+    Tie-Break bei mehreren Segmenten auf demselben Paar (ueberlappende Ways).
+
+    Sonderfaelle:
+      - Nur die Gegenrichtung vorhanden (bidirektionale Strasse): Segment wird
+        gespiegelt (u/v getauscht, Geometrie gedreht). Laenge und Bauwerks-Tags
+        sind richtungsunabhaengig.
+      - Paar fehlt ganz (Skript 01 hat das Segment verloren): synthetisches
+        Segment aus dem Koordinatenpaar, Attribute vom Nachbarsegment; nur bis
+        PAIR_MAX_GAP_SHARE der Kantenlaenge.
+      - Knoten-IDs: Enden = u/v der Kante (die koordinatenbasierten IDs der
+        Detaildatei koennen bei Knoten < 1 m Abstand kollidieren).
+    Rueckgabe: GeoDataFrame (u -> v, lueckenlos) oder None (nicht aufloesbar)."""
+    pair_idx = osmid_index.get("pair")
+    if not pair_idx:
+        return None
+    try:
+        coords = [_xy5(c) for c in edge.geometry.coords]
+        u0, v0 = int(edge["u"]), int(edge["v"])
+    except Exception:
+        return None
+    n = len(coords) - 1
+    if n < 1:
+        return None
+    eos = set(_osmid_list(edge.get("osmid", "")))
+    er = _maybe_bool(edge.get("reversed")) if ("reversed" in edge) else None
+    node_xy = osmid_index.get("node_xy", {})
+
+    picks = []                     # je Paar: (row_idx, flip) oder None
+    for a, b in zip(coords[:-1], coords[1:]):
+        flip = False
+        cand = pair_idx.get((a, b))
+        if not cand:
+            cand = pair_idx.get((b, a))
+            flip = True
+        if not cand:
+            picks.append(None)
+            continue
+        best = min(cand, key=lambda c: ((c[1] not in eos) if eos else False,
+                                        (c[2] != er) if er is not None else False))
+        picks.append((best[0], flip))
+
+    found = [p for p in picks if p is not None]
+    if not found:
+        return None
+    n_gap = n - len(found)
+    if n_gap:
+        seg_m = _geo_seg_lengths_m(coords)
+        tot = float(seg_m.sum())
+        gap = float(sum(seg_m[j] for j, p in enumerate(picks) if p is None))
+        if tot <= 0 or gap > PAIR_MAX_GAP_SHARE * tot:
+            return None
+
+    src = gdf_edges_detailed.loc[[p[0] for p in found]]
+    src_rows = [r for _, r in src.iterrows()]
+    by_pos, k = {}, 0
+    for j, p in enumerate(picks):
+        if p is not None:
+            by_pos[j] = src_rows[k]; k += 1
+
+    # Knoten-ID je Koordinatenindex
+    nid = [None] * (n + 1)
+    nid[0], nid[n] = u0, v0
+    try:
+        for j in range(1, n):
+            if picks[j] is not None:          # Segment j beginnt an Knoten j
+                r, fl = by_pos[j], picks[j][1]
+                nid[j] = int(r["v"] if fl else r["u"])
+            elif picks[j - 1] is not None:    # Segment j-1 endet an Knoten j
+                r, fl = by_pos[j - 1], picks[j - 1][1]
+                nid[j] = int(r["u"] if fl else r["v"])
+            else:
+                nid[j] = node_xy.get(coords[j])
+                if nid[j] is None:
+                    return None
+    except (TypeError, ValueError):
+        return None
+
+    rows, n_flip = [], 0
+    for j in range(n):
+        if picks[j] is not None:
+            row = by_pos[j].copy()
+            if picks[j][1]:
+                n_flip += 1
+                if "reversed" in row:
+                    rb = _maybe_bool(row["reversed"])
+                    if rb is not None:
+                        row["reversed"] = (not rb)
+        else:
+            # naechstliegendes vorhandenes Segment als Attribut-Vorlage
+            jj = min(by_pos.keys(), key=lambda q: (abs(q - j), q))
+            row = by_pos[jj].copy()
+            row["length"] = round(float(seg_m[j]), 1)
+        row["u"], row["v"] = nid[j], nid[j + 1]
+        row["geometry"] = LineString([coords[j], coords[j + 1]])
+        rows.append(row)
+
+    _SEQ_STATS["pair_ok"] += 1
+    if n_flip:
+        _SEQ_STATS["pair_flipped_edges"] += 1
+    if n_gap:
+        _SEQ_STATS["pair_gap_edges"] += 1
+        _SEQ_STATS["pair_gap_segments"] += n_gap
+    out = gpd.GeoDataFrame(rows, crs="EPSG:4326")
+    return out.set_crs("EPSG:4326", allow_override=True)
+
+
+def get_detailed_sequence(edge, gdf_edges_detailed, osmid_index):
+    """Detail-Sequenz einer Kante: zuerst Koordinatenpaar-Abgleich, nur wenn der
+    nicht aufloesbar ist die alte OSMID-/u-v-Verkettung als Rueckfall."""
+    try:
+        seq = get_pair_detailed_sequence(edge, gdf_edges_detailed, osmid_index)
+    except Exception:
+        seq = None
+    if seq is not None and not seq.empty:
+        return seq
+    _SEQ_STATS["walk_fallback"] += 1
+    return get_directed_detailed_sequence(edge, gdf_edges_detailed, osmid_index)
 
 def _empty_like(df, crs="EPSG:4326"):
     cols = list(df.columns) if isinstance(df, (pd.DataFrame, gpd.GeoDataFrame)) else []
@@ -1257,8 +1416,12 @@ def get_directed_detailed_sequence(edge, gdf_edges_detailed, osmid_index, DEBUG=
             return cur_node, last_osm, False
 
         # --- Main chaining loop ---
+        # cur != v0: Erreicht schon das Startsegment v0 (Kante aus EINEM Segment),
+        # darf nicht weiterverkettet werden. Sonst laeuft die Kette ueber v0 hinaus
+        # in die Folgekante und (ueber Duplikate) zurueck -> Stichfahrt in Geometrie
+        # und Laenge (z. B. 15,2 m -> 86,2 m), oder sie kehrt nie zurueck (Teilkette).
         guard = 0
-        while guard < (len(cand) + len(cand_alt) + 10):
+        while cur != v0 and guard < (len(cand) + len(cand_alt) + 10):
             guard += 1
 
             new_cur, last_osm_new, ok = try_current(cur, last_osm)
@@ -1465,6 +1628,15 @@ def split_once_at_half(edge, seq_det: gpd.GeoDataFrame):
 import sys
 
 
+def _seq_spans_edge(edge_row, seq_det):
+    """True, wenn die Detail-Sequenz die Kante exakt von u nach v ueberspannt."""
+    try:
+        return (int(seq_det.iloc[0]['u']) == int(edge_row['u'])
+                and int(seq_det.iloc[-1]['v']) == int(edge_row['v']))
+    except (TypeError, ValueError):
+        return False
+
+
 def _canonicalize_to_detailed(edge_row, seq_det):
     """Ersetzt Geometrie + Laenge einer (nicht gesplitteten) Kante durch ihre
     konkatenierte DETAILGEOMETRIE. Damit nutzen kept- und split-Kanten dieselbe
@@ -1609,6 +1781,7 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
         gdf_edges_detailed = gdf_edges_detailed.set_crs("EPSG:4326", allow_override=True)
 
     osmid_index = build_osmid_index_for_detailed(gdf_edges_detailed)
+    _SEQ_STATS.clear()
 
     is_long = pd.to_numeric(gdf_edges_simplified['length'], errors='coerce').fillna(0.0) > float(max_allowed_length)
     long_edges = gdf_edges_simplified[is_long]
@@ -1623,7 +1796,7 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
         canon = []
         for _, e in keep_edges.iterrows():
             try:
-                seq = get_directed_detailed_sequence(e, gdf_edges_detailed, osmid_index)
+                seq = get_detailed_sequence(e, gdf_edges_detailed, osmid_index)
                 r = _canonicalize_to_detailed(e, seq)
             except Exception:
                 r = None
@@ -1659,10 +1832,18 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
                       dynamic_ncols=True, leave=False, file=sys.stdout)
 
     n_fb_edges = n_fb_parts = n_fb_unsplittable = 0
+    n_partial_seq = 0
 
     # -------- Initial sequences --------
     for _, e in long_edges.iterrows():
-        seq = get_directed_detailed_sequence(e, gdf_edges_detailed, osmid_index)
+        seq = get_detailed_sequence(e, gdf_edges_detailed, osmid_index)
+        # Guard: get_directed_detailed_sequence kann TEILKETTEN liefern (z. B. wenn
+        # Duplikate in der sortierten Detaildatei die Kette rueckwaerts laufen lassen).
+        # Eine Teilkette wuerde die Kante hier durch einen Stummel ersetzen, der v nie
+        # erreicht (Fahrbahn fehlt im Netz). Daher wie "keine Sequenz" behandeln.
+        if not seq.empty and not _seq_spans_edge(e, seq):
+            n_partial_seq += 1
+            seq = seq.iloc[0:0]
         if seq.empty:
             # Keine Detail-Sequenz -> Fallback: an eigener Geometrie splitten
             # (sonst bleibt die Kante ungeteilt, s. _split_edge_by_own_geometry).
@@ -1768,6 +1949,13 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
     pbar_tasks.close()
     pbar_final.close()
 
+    print(f"Detail-Sequenzen: {_SEQ_STATS['pair_ok']} per Koordinatenpaar "
+          f"(davon {_SEQ_STATS['pair_flipped_edges']} mit gespiegelten Segmenten, "
+          f"{_SEQ_STATS['pair_gap_edges']} mit {_SEQ_STATS['pair_gap_segments']} "
+          f"aufgefuellten Luecken), {_SEQ_STATS['walk_fallback']} Rueckfall auf Verkettung")
+    if n_partial_seq:
+        print(f"Unvollstaendige Detail-Sequenz (erreicht v nicht): {n_partial_seq} lange "
+              f"Kante(n) -> Fallback statt Teilkette")
     if n_fb_edges or n_fb_unsplittable:
         print(f"Fallback-Splitting (eigene Geometrie): {n_fb_edges} Kante(n) -> "
               f"{n_fb_parts} Teile; ungeteilt geblieben: {n_fb_unsplittable}")

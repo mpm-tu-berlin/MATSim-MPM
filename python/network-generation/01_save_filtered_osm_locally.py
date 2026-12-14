@@ -464,9 +464,110 @@ def _sort_detailed_fast(gdf_edges_simplified, gdf_edges_detailed, total_detailed
     return result_gdf, edge_mask_to_be_deleted
 
 
+def _round_geoms_5(gdf, geom_type):
+    """Geometrie-Koordinaten auf 5 Nachkommastellen runden (wie im Altpfad)."""
+    gdf['geometry'] = gdf['geometry'].apply(
+        lambda geom: geom.simplify(0) if geom.is_empty else geom
+    ).apply(
+        lambda geom: type(geom)([(round(x, 5), round(y, 5)) for x, y in geom.coords])
+        if geom.geom_type == geom_type else geom
+    )
+    return gdf
+
+
+def _sort_detailed_by_merged(gdf_edges_simplified, gdf_edges_detailed):
+    """Ordnet jeder simplified-Kante ihre Detailsegmente EXAKT zu, ueber die von
+    osmnx beim Vereinfachen protokollierten Knotenpaare (`merged_edges`,
+    simplify_graph(track_merged=True)).
+
+    Ersetzt die Koordinaten-/OSMID-/reversed-Heuristik der alten Sortierschleifen:
+      - Zuordnung ueber Knoten-IDs statt gerundeter Koordinaten (keine Kollisionen
+        bei Knoten < 1 m Abstand),
+      - jedes Segment gehoert zu genau einer Kante (keine Duplikate, keine
+        verlorenen Segmente), der Anschlussknoten ist nur Grenze,
+      - unabhaengig von OSMID und 'reversed' (in OSM/osmnx nicht verlaesslich).
+    Nicht zusammengefasste Kanten (ohne `merged_edges`) entsprechen direkt der
+    Detailkante (u, v, key). Liegen zwischen zwei Zwischenknoten mehrere
+    Detailkanten (doppelt digitalisierte Ways), behaelt osmnx die erste; dieselbe
+    wird hier gewaehlt.
+
+    Rueckgabe: (result_gdf, missing_labels). result_gdf traegt u/v/key der
+    Detailkante sowie s_u/s_v/s_key/s_seq (Elternkante + Position in der Kette)."""
+    first_pos, pos_uvk = {}, {}
+    for p, (u, v, k) in enumerate(gdf_edges_detailed.index):
+        first_pos.setdefault((u, v), p)
+        pos_uvk[(u, v, k)] = p
+
+    merged_col = (gdf_edges_simplified['merged_edges'].tolist()
+                  if 'merged_edges' in gdf_edges_simplified.columns
+                  else [None] * len(gdf_edges_simplified))
+    order, s_u, s_v, s_key, s_seq, missing = [], [], [], [], [], []
+    for (u, v, k), me in zip(gdf_edges_simplified.index, merged_col):
+        if isinstance(me, (list, tuple)) and len(me) > 0:
+            chain = [first_pos.get((a, b)) for a, b in me]
+        else:
+            chain = [pos_uvk.get((u, v, k))]
+        if any(c is None for c in chain):
+            missing.append((u, v, k))
+            continue
+        for q, c in enumerate(chain):
+            order.append(c); s_u.append(u); s_v.append(v); s_key.append(k); s_seq.append(q)
+
+    result_gdf = gdf_edges_detailed.iloc[order].reset_index()
+    result_gdf['s_u'], result_gdf['s_v'] = s_u, s_v
+    result_gdf['s_key'], result_gdf['s_seq'] = s_key, s_seq
+    n_dup = len(order) - len(set(order))
+    print(f"Zuordnung ueber merged_edges: {len(order)} Detailsegmente fuer "
+          f"{len(gdf_edges_simplified) - len(missing)} Kanten; mehrfach vergeben: {n_dup}; "
+          f"Kanten ohne vollstaendige Detailkette: {len(missing)}")
+    return result_gdf, missing
+
+
+def _build_region_merged(fetch, label, output_file_simplified, output_file_detailed_sorted):
+    """Pipeline-Pfad 'merged': OSM nur EINMAL einlesen (Detailgraph), den
+    simplified-Graphen daraus ableiten und die Zuordnung aus osmnx uebernehmen.
+
+    Aequivalent zum Altpfad bei der Graphbildung: graph_from_xml(simplify=True,
+    retain_all=False) macht intern genau largest_component -> simplify_graph."""
+    print(f"Lade detailliertes Straßennetz für: {label}")
+    G = fetch(simplify=False, retain_all=True, truncate_by_edge=True)
+    gdf_nodes_detailed, gdf_edges_detailed = ox.convert.graph_to_gdfs(
+        G, nodes=True, edges=True, node_geometry=True, fill_edge_geometry=True)
+
+    print("Leite vereinfachtes Straßennetz ab (groesste Komponente, simplify, track_merged)...")
+    G = ox.truncate.largest_component(G, strongly=False)
+    G = ox.simplification.simplify_graph(G, track_merged=True)
+    gdf_nodes_simplified, gdf_edges_simplified = ox.convert.graph_to_gdfs(
+        G, nodes=True, edges=True, node_geometry=True, fill_edge_geometry=True)
+    del G
+
+    gdf_nodes_simplified = _round_geoms_5(gdf_nodes_simplified.to_crs(epsg=4326), "Point")
+    gdf_edges_simplified = _round_geoms_5(gdf_edges_simplified.to_crs(epsg=4326), "LineString")
+    gdf_nodes_detailed = _round_geoms_5(gdf_nodes_detailed.to_crs(epsg=4326), "Point")
+    gdf_edges_detailed = _round_geoms_5(gdf_edges_detailed.to_crs(epsg=4326), "LineString")
+    gdf_edges_simplified['length'] = gdf_edges_simplified['length'].round(1)
+    gdf_edges_detailed['length'] = gdf_edges_detailed['length'].round(1)
+
+    print(f"Gesamtlänge aller Elemente in gdf_edges_simplified: {gdf_edges_simplified['length'].sum()}")
+    print(f"Gesamtlänge aller Elemente in gdf_edges_detailed: {gdf_edges_detailed['length'].sum()}")
+    result_gdf, missing = _sort_detailed_by_merged(gdf_edges_simplified, gdf_edges_detailed)
+    print(f"Gesamtlänge aller Elemente in result_gdf: {result_gdf['length'].sum()}")
+
+    gdf_edges_simplified = gdf_edges_simplified.drop(index=missing)
+    gdf_edges_simplified = gdf_edges_simplified.drop(columns=['merged_edges'], errors='ignore')
+
+    print(f"Speichere Daten in {output_file_detailed_sorted}.gpkg ...")
+    gdf_nodes_detailed.to_file(f"{output_file_detailed_sorted}.gpkg", layer="nodes", driver="GPKG")
+    result_gdf.to_file(f"{output_file_detailed_sorted}.gpkg", layer="edges", driver="GPKG")
+    print(f"Speichere Daten in {output_file_simplified}.gpkg ...")
+    gdf_nodes_simplified.to_file(f"{output_file_simplified}.gpkg", layer="nodes", driver="GPKG")
+    gdf_edges_simplified.to_file(f"{output_file_simplified}.gpkg", layer="edges", driver="GPKG")
+    print(f"Gesamtlänge aller Elemente in gdf_edges_simplified_final: {gdf_edges_simplified['length'].sum()}")
+
+
 def build_region(area="Germany", bbox=None, out_prefix=None,
                  highway_types=DEFAULT_HIGHWAY_FILTER,
-                 sort_impl="fast", pbf_path=None, filtered_osm=None):
+                 sort_impl="merged", pbf_path=None, filtered_osm=None):
     """Laedt OSM-Strassennetz (simplified + detailed) fuer eine Region und schreibt
     zwei GPKGs (simplified + detailed_sorted). Region entweder per Ortsname `area`
     ODER `bbox`=(west, south, east, north). `out_prefix` bestimmt die Ausgabepfade
@@ -529,6 +630,14 @@ def build_region(area="Germany", bbox=None, out_prefix=None,
             retain_all=retain_all, truncate_by_edge=truncate_by_edge,
             custom_filter=highway_types)
     #------------------------------------------------------
+
+    # Default seit 2026-12: exakte Zuordnung ueber osmnx-`merged_edges` (ein
+    # Einlesevorgang). 'fast'/'legacy' sind die alten Koordinaten-/OSMID-
+    # Sortierschleifen (vergeben Segmente doppelt bzw. verlieren welche; nur noch
+    # zur Reproduktion alter Netze).
+    if sort_impl == "merged":
+        _build_region_merged(_fetch, area or bbox, output_file_simplified, output_file_detailed_sorted)
+        return
 
     print(f"Lade vereinfachtes Straßennetz für: {area or bbox}")
     # PIPELINE-STANDARD (Backbone): simplify=True (Topologie), retain_all=False
@@ -804,11 +913,15 @@ if __name__ == "__main__":
     parser.add_argument("--area", default="Germany", help="Ortsname (Overpass) bzw. Namensbasis")
     parser.add_argument("--out-prefix", default="data/germany")
     parser.add_argument("--highway-filter", default=DEFAULT_HIGHWAY_FILTER)
+    parser.add_argument("--sort-impl", choices=["merged", "fast", "legacy"], default="merged",
+                        help="merged (Default): exakte Zuordnung ueber osmnx merged_edges; "
+                             "fast/legacy: alte Sortierschleifen (nur Reproduktion)")
     args = parser.parse_args()
 
     if args.source == "pbf":
         pbf = download_geofabrik(args.pbf_url, args.pbf)
         build_region(area=args.area, out_prefix=args.out_prefix, highway_types=args.highway_filter,
-                     pbf_path=pbf, filtered_osm=args.filtered_osm)
+                     pbf_path=pbf, filtered_osm=args.filtered_osm, sort_impl=args.sort_impl)
     else:
-        build_region(area=args.area, out_prefix=args.out_prefix, highway_types=args.highway_filter)
+        build_region(area=args.area, out_prefix=args.out_prefix, highway_types=args.highway_filter,
+                     sort_impl=args.sort_impl)
