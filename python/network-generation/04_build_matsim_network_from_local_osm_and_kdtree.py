@@ -33,7 +33,7 @@ Refactored and documented in English.
 """
 
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 import gzip
 import xml.etree.ElementTree as ET
 import xml.dom.minidom as md
@@ -1966,6 +1966,346 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
 
     return out, split_nodes_xy
 
+def short_edges_fast(gdf_edges_simplified: gpd.GeoDataFrame,
+                     gdf_edges_detailed: gpd.GeoDataFrame,
+                     max_allowed_length: float):
+    """Schneller Ersatz fuer short_edges (gleiche Ausgabe, Minuten statt Stunden).
+
+    Rechnet die Kettenbildung per Koordinatenpaar (get_pair_detailed_sequence) und
+    das rekursive Halbieren (split_once_at_half/make_block) auf Arrays/Dicts statt
+    mit pandas-Zugriffen je Kante und einem GeoDataFrame je Teilstueck. Die Logik
+    ist bewusst 1:1 uebernommen (gleiche Schnittwahl, gleiche Attribute, gleiche
+    Reihenfolge). Kanten, die der Paarabgleich nicht aufloest, laufen unveraendert
+    durch die alte short_edges (inkl. Verkettungs-Rueckfall und Guards) und werden
+    am Ende angehaengt.
+    Returns (edges_out_gdf, split_nodes_xy_dict)."""
+    import shapely
+    if not gdf_edges_simplified.crs:
+        gdf_edges_simplified = gdf_edges_simplified.set_crs("EPSG:4326", allow_override=True)
+    if not gdf_edges_detailed.crs:
+        gdf_edges_detailed = gdf_edges_detailed.set_crs("EPSG:4326", allow_override=True)
+    maxlen = float(max_allowed_length)
+
+    # ---------- Detail-Tabelle als Arrays ----------
+    det = gdf_edges_detailed
+    nD = len(det)
+    dgeom = det.geometry.values
+    dcnt = shapely.get_num_coordinates(dgeom)
+    dco = np.round(shapely.get_coordinates(dgeom), 5)
+    doff = np.concatenate([[0], np.cumsum(dcnt)])
+    dU = pd.to_numeric(det['u'], errors='coerce').to_numpy(dtype=float)
+    dV = pd.to_numeric(det['v'], errors='coerce').to_numpy(dtype=float)
+    dLraw = det['length'].tolist()
+    dLnum = pd.to_numeric(det['length'], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+    d_osm_raw = det['osmid'].tolist() if 'osmid' in det.columns else [''] * nD
+    has_rev = 'reversed' in det.columns
+    d_rev = [_maybe_bool(x) for x in det['reversed'].tolist()] if has_rev else [None] * nD
+    d_hw = det['highway'].tolist() if 'highway' in det.columns else None
+    has_ms = 'maxspeed' in det.columns
+    d_ms_raw = det['maxspeed'].tolist() if has_ms else None
+    has_ow = 'oneway' in det.columns
+    d_ow = (det['oneway'].astype(str).str.lower().isin(['1', 'true', 'yes']).to_numpy()
+            if has_ow else None)
+    _yes = ("yes", "true", "1", "viaduct", "bridge", "tunnel")
+    d_struct = np.zeros(nD, dtype=bool)
+    for key in ("bridge", "tunnel"):          # wie _is_structure (Detailzeilen: skalare Tags)
+        if key in det.columns:
+            for i, val in enumerate(det[key].tolist()):
+                vals = val if isinstance(val, (list, tuple)) else [val]
+                for v in vals:
+                    if str(v).strip().lower() in _yes:
+                        d_struct[i] = True
+                        break
+
+    _osm_cache = {}
+    def osm_ids(pos):
+        r = _osm_cache.get(pos)
+        if r is None:
+            try:
+                r = _osmid_list(d_osm_raw[pos])
+            except Exception:
+                r = []
+            _osm_cache[pos] = r
+        return r
+
+    _ms_cache = {}
+    def ms_vals(pos):
+        r = _ms_cache.get(pos)
+        if r is None:
+            x = d_ms_raw[pos]
+            xs = x if isinstance(x, (list, tuple, np.ndarray)) else [x]
+            r = [_normalize_maxspeed(v) for v in xs]
+            _ms_cache[pos] = r
+        return r
+
+    # Koordinatenpaar-Index + Knoten-ID je Koordinate (wie build_osmid_index_for_detailed)
+    pair_idx = defaultdict(list)
+    node_xy = {}
+    dxy = [tuple(c) for c in dco.tolist()]
+    for i in range(nD):
+        if dcnt[i] != 2:
+            continue
+        a, b = dxy[doff[i]], dxy[doff[i] + 1]
+        pair_idx[(a, b)].append(i)
+        if a not in node_xy and dU[i] == dU[i]:
+            node_xy[a] = int(dU[i])
+        if b not in node_xy and dV[i] == dV[i]:
+            node_xy[b] = int(dV[i])
+
+    # ---------- simplified-Kanten ----------
+    sim = gdf_edges_simplified
+    sgeom = sim.geometry.values
+    scnt = shapely.get_num_coordinates(sgeom)
+    sco = np.round(shapely.get_coordinates(sgeom), 5)
+    soff = np.concatenate([[0], np.cumsum(scnt)])
+    sxy = [tuple(c) for c in sco.tolist()]
+    cols = list(sim.columns)
+    records = sim.to_dict('records')
+    sL = pd.to_numeric(sim['length'], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+
+    stats = defaultdict(int)
+    split_nodes_xy = {}
+    seen_parts = set()
+    keep_rows, split_rows, leftover = [], [], []
+    n_fb_edges = n_fb_parts = n_fb_unsplittable = 0
+
+    def resolve(k, rec):
+        """Paarabgleich wie get_pair_detailed_sequence -> Kette als Listen oder None."""
+        coords = sxy[soff[k]:soff[k + 1]]
+        n = len(coords) - 1
+        if n < 1:
+            return None
+        try:
+            u0, v0 = int(rec["u"]), int(rec["v"])
+            eos = set(_osmid_list(rec.get("osmid", "")))
+        except Exception:
+            return None
+        er = _maybe_bool(rec.get("reversed")) if ("reversed" in rec) else None
+        pos = [-1] * n
+        flip = [False] * n
+        for j in range(n):
+            a, b = coords[j], coords[j + 1]
+            fl = False
+            cand = pair_idx.get((a, b))
+            if not cand:
+                cand = pair_idx.get((b, a))
+                fl = True
+            if not cand:
+                continue
+            if len(cand) == 1:
+                best = cand[0]
+            else:
+                def _key(c):
+                    ids = osm_ids(c)
+                    o1 = ids[0] if ids else None
+                    return ((o1 not in eos) if eos else False,
+                            (d_rev[c] != er) if er is not None else False)
+                best = min(cand, key=_key)
+            pos[j] = best
+            flip[j] = fl
+        found = [j for j in range(n) if pos[j] >= 0]
+        if not found:
+            return None
+        n_gap = n - len(found)
+        seg_m = None
+        if n_gap:
+            seg_m = _geo_seg_lengths_m(coords)
+            tot = float(seg_m.sum())
+            gap = float(sum(seg_m[j] for j in range(n) if pos[j] < 0))
+            if tot <= 0 or gap > PAIR_MAX_GAP_SHARE * tot:
+                return None
+        nid = [None] * (n + 1)
+        nid[0], nid[n] = u0, v0
+        for j in range(1, n):
+            if pos[j] >= 0:
+                x = dV[pos[j]] if flip[j] else dU[pos[j]]
+            elif pos[j - 1] >= 0:
+                x = dU[pos[j - 1]] if flip[j - 1] else dV[pos[j - 1]]
+            else:
+                x = node_xy.get(coords[j])
+                if x is None:
+                    return None
+            if x != x:
+                return None
+            nid[j] = int(x)
+        apos, lraw = [], []
+        for j in range(n):
+            if pos[j] >= 0:
+                apos.append(pos[j]); lraw.append(dLraw[pos[j]])
+            else:
+                jj = min(found, key=lambda q: (abs(q - j), q))
+                apos.append(pos[jj]); lraw.append(round(float(seg_m[j]), 1))
+        lens = pd.to_numeric(pd.Series(lraw), errors='coerce').fillna(0.0).to_numpy(dtype=float) \
+            if n_gap else dLnum[np.asarray(apos, dtype=np.int64)]
+        stats["pair_ok"] += 1
+        if any(flip):
+            stats["pair_flipped_edges"] += 1
+        if n_gap:
+            stats["pair_gap_edges"] += 1
+            stats["pair_gap_segments"] += n_gap
+        return coords, nid, apos, np.ascontiguousarray(lens, dtype=float)
+
+    def struct_fractions(apos, lens, a, b):
+        """wie _struct_fractions fuer den Block [a, b)."""
+        bl = lens[a:b]
+        total = float(bl.sum())
+        if not np.isfinite(total) or total <= 0:
+            return None
+        cum = np.concatenate([[0.0], np.cumsum(bl)]) / total
+        ivals = []
+        for i in range(b - a):
+            if d_struct[apos[a + i]]:
+                if ivals and abs(ivals[-1][1] - cum[i]) < 1e-12:
+                    ivals[-1] = (ivals[-1][0], float(cum[i + 1]))
+                else:
+                    ivals.append((float(cum[i]), float(cum[i + 1])))
+        return ivals
+
+    def make_block(parent, chain, a, b):
+        """wie make_block in split_once_at_half fuer den Block [a, b)."""
+        coords, nid, apos, lens = chain
+        row = dict(parent)
+        row['u'] = str(int(nid[a]))
+        row['v'] = str(int(nid[b]))
+        row['geometry'] = LineString(coords[a:b + 1])
+        L_sum = lens[a:b].sum()
+        if not np.isfinite(L_sum) or L_sum <= 0:
+            try:
+                L_sum = float(gpd.GeoSeries([row['geometry']], crs="EPSG:4326").to_crs(3857).length.iloc[0])
+            except Exception:
+                L_sum = 1.0
+        row['length'] = float(max(1.0, L_sum))
+        if d_hw is not None:
+            row['highway'] = d_hw[apos[a]]
+        else:
+            row['highway'] = parent.get('highway', 'unknown')
+        if has_ms:
+            try:
+                vals = []
+                for q in range(a, b):
+                    vals.extend(ms_vals(apos[q]))
+                vals = [v for v in vals if v is not None and math.isfinite(v)]
+                row['maxspeed'] = float(max(vals)) if vals else np.nan
+            except Exception:
+                row['maxspeed'] = parent.get('maxspeed', 50.0)
+        else:
+            row['maxspeed'] = parent.get('maxspeed', 50.0)
+        row['oneway'] = bool(d_ow[np.asarray(apos[a:b], dtype=np.int64)].any()) if has_ow else False
+        orig_ids = set(_osmid_list(parent.get('osmid', '')))
+        ids, seen = [], set()
+        for q in range(a, b):
+            for osm in osm_ids(apos[q]):
+                if osm not in seen:
+                    seen.add(osm); ids.append(osm)
+        row['osmid'] = "[" + ",".join(str(x) for x in ids if (not orig_ids) or (x in orig_ids)) + "]"
+        row['_struct_ivals'] = struct_fractions(apos, lens, a, b)
+        row['origin'] = 'split'
+        return row
+
+    def own_geometry_fallback(row):
+        """Kante/Teil ohne teilbare Detail-Sequenz: wie im Original-Hauptloop."""
+        nonlocal n_fb_edges, n_fb_parts, n_fb_unsplittable
+        parts = _split_edge_by_own_geometry(pd.Series(row), maxlen, split_nodes_xy)
+        if parts is not None:
+            n_fb_edges += 1; n_fb_parts += len(parts)
+            for pdf in parts:
+                split_rows.append(pdf.iloc[0].to_dict())
+        else:
+            n_fb_unsplittable += 1
+            r = dict(row); r['origin'] = 'keep'
+            split_rows.append(r)
+
+    # ---------- 1) kurze Kanten kanonisieren, lange einreihen ----------
+    queue = deque()
+    for k, rec in enumerate(tqdm(records, desc="Detail-Sequenzen", unit="edge",
+                                 mininterval=1.0, file=sys.stdout)):
+        chain = resolve(k, rec)
+        if chain is None:
+            leftover.append(k)
+            continue
+        coords, nid, apos, lens = chain
+        if not (sL[k] > maxlen):
+            row = dict(rec)
+            row['origin'] = 'keep'
+            if len(coords) >= 2:              # wie _canonicalize_to_detailed
+                row['geometry'] = LineString(coords)
+                L = lens.sum()
+                if np.isfinite(L) and L > 0:
+                    row['length'] = float(L)
+                row['_struct_ivals'] = struct_fractions(apos, lens, 0, len(apos))
+            keep_rows.append(row)
+        else:
+            queue.append((rec, chain, 0, len(apos)))
+
+    # ---------- 2) rekursiv halbieren (FIFO, wie Original) ----------
+    pbar = tqdm(total=len(queue), desc="Splitting work", unit="task", mininterval=1.0, file=sys.stdout)
+    while queue:
+        edge, chain, a, b = queue.popleft()
+        pbar.update(1)
+        coords, nid, apos, lens = chain
+        L = float(edge['length'])
+        if L <= maxlen:
+            r = dict(edge); r['origin'] = 'split'
+            split_rows.append(r)
+            continue
+        n = b - a
+        if L <= 0 or n < 2:
+            own_geometry_fallback(edge)
+            continue
+        bl = lens[a:b]
+        half = 0.5 * L
+        cum_fwd = np.cumsum(bl)
+        cum_bwd = np.cumsum(bl[::-1])
+        k_fwd = int(np.searchsorted(cum_fwd, half, side='left'))
+        k_bwd = int(np.searchsorted(cum_bwd, half, side='left'))
+        over_fwd = cum_fwd[k_fwd] - half if k_fwd < n else float('inf')
+        over_bwd = cum_bwd[k_bwd] - half if k_bwd < n else float('inf')
+        use_front = (over_fwd <= over_bwd)
+        cut = (k_fwd if use_front else (n - k_bwd))
+        if cut <= 0:
+            cut = 1
+        elif cut >= n:
+            cut = n - 1
+        c = a + cut
+        split_nodes_xy[str(int(nid[c]))] = (float(coords[c][0]), float(coords[c][1]))
+        for (x, y) in ((a, c), (c, b)):
+            part = make_block(edge, chain, x, y)
+            if float(part['length']) > maxlen:
+                key = (str(part['u']), str(part['v']), int(round(float(part['length']))),
+                       str(part.get('osmid')), int(y - x))
+                if key not in seen_parts:
+                    seen_parts.add(key)
+                    queue.append((part, chain, x, y))
+                    pbar.total += 1
+            else:
+                split_rows.append(part)
+    pbar.close()
+
+    print(f"Detail-Sequenzen: {stats['pair_ok']} per Koordinatenpaar "
+          f"(davon {stats['pair_flipped_edges']} mit gespiegelten Segmenten, "
+          f"{stats['pair_gap_edges']} mit {stats['pair_gap_segments']} "
+          f"aufgefuellten Luecken), {len(leftover)} ueber die alte Verkettung")
+    if n_fb_edges or n_fb_unsplittable:
+        print(f"Fallback-Splitting (eigene Geometrie): {n_fb_edges} Kante(n) -> "
+              f"{n_fb_parts} Teile; ungeteilt geblieben: {n_fb_unsplittable}")
+
+    all_rows = keep_rows + split_rows
+    out_cols = cols + [c for c in ('origin', '_struct_ivals') if c not in cols]
+    out = gpd.GeoDataFrame(pd.DataFrame(all_rows, columns=out_cols if all_rows else None),
+                           geometry='geometry', crs="EPSG:4326") if all_rows else None
+
+    # ---------- 3) Rest ueber die alte Implementierung ----------
+    if leftover:
+        rest, rest_nodes = short_edges(sim.iloc[leftover], gdf_edges_detailed, maxlen)
+        split_nodes_xy.update(rest_nodes)
+        out = rest if out is None else pd.concat([out, rest], ignore_index=True)
+    if out is None:
+        out = gpd.GeoDataFrame(columns=out_cols, geometry='geometry', crs="EPSG:4326")
+    if not out.crs:
+        out = out.set_crs("EPSG:4326", allow_override=True)
+    return out, split_nodes_xy
+
+
 def write_matsim_network(gdf_nodes, gdf_edges, epsg_code, output_path, nodes_without_z: set = None):
     """
     Write a MATSim network (network_v2 DTD). For non-oneway links, produce two directed links.
@@ -2244,6 +2584,7 @@ def generate_network(
         smooth_rms_m: float = 1.0,
         sample_step_m: float = 5.0,
         dense_heights_csv: str = None,
+        split_impl: str = "fast",
 ):
     """Baut das MATSim-Netz. Wird `dense_heights_csv` gesetzt, wird zusaetzlich das
     im Hoehen-Schritt ohnehin berechnete DICHTE Fahrbahnprofil (lon, lat, z) als CSV
@@ -2265,7 +2606,9 @@ def generate_network(
 
     # --- Kanten kürzen ---
     print(f"\nShortening edges for area={area} with max_allowed_link_length={max_allowed_link_length} m ...")
-    gdf_edges_shortened, split_nodes_xy = short_edges(
+    # 'fast' (Default): array-basiert, gleiche Ausgabe; 'legacy': alte pandas-Schleife.
+    _short = short_edges if split_impl == "legacy" else short_edges_fast
+    gdf_edges_shortened, split_nodes_xy = _short(
         gdf_edges_simplified=gdf_edges_simplified,
         gdf_edges_detailed=gdf_edges_detailed,
         max_allowed_length=max_allowed_link_length
