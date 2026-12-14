@@ -721,7 +721,11 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
                 break
         return path_nodes, path_edges
 
-    for j in junctions:
+    # sorted(): `junctions` ist ein Set von Knoten-IDs (Strings); seine Reihenfolge
+    # aendert sich von Prozess zu Prozess (Hash-Randomisierung). Sie bestimmt die
+    # Laufrichtung der Korridore und damit den Spline-Fit -> ohne feste Reihenfolge
+    # sind die Hoehen zweier Laeufe nicht identisch (gemessen bis 2 m).
+    for j in sorted(junctions):
         for (ek, o) in adj[j]:
             if ek not in visited:
                 corridors.append(walk(j, ek, o))
@@ -787,7 +791,7 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
         except Exception:
             direct_nodes.extend(path_nodes)
 
-    for n in junctions:                # Kreuzungen immer direkt (konsistent ueber Korridore)
+    for n in sorted(junctions):        # Kreuzungen immer direkt (konsistent ueber Korridore)
         direct_nodes.append(n)
     for n in adj:                      # nicht abgedeckte Knoten
         if n not in covered and n not in junctions:
@@ -885,6 +889,15 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
                 zfun = lambda q, a=s_fit, b=z_fit: float(np.interp(q, a, b))
         else:
             zfun = lambda q, a=s_fit, b=z_fit: float(np.interp(q, a, b))
+        # KEINE Extrapolation ueber die DTM-Abdeckung hinaus: Der Spline ist nur auf
+        # [s_lo, s_hi] (erster/letzter Punkt mit DTM-Hoehe) gestuetzt. Jenseits davon
+        # (Korridor laeuft ueber den DTM-Rand, z. B. A 17 hinter der Grenze) lieferte
+        # die kubische Extrapolation Hoehen bis +-200 km. Dort gibt es keine Hoehe:
+        # NaN -> Knoten ohne z (Energiemodell rechnet dann eben, Grade 0).
+        _s_lo, _s_hi = float(s_fit[0]), float(s_fit[-1])
+        _tol = 2.0 * max(1.0, float(sample_step_m))
+        zfun = (lambda q, _f=zfun, _a=_s_lo, _b=_s_hi, _t=_tol:
+                _f(min(max(q, _a), _b)) if (_a - _t) <= q <= (_b + _t) else float("nan"))
         if st_mask is not None and st_mask.any():
             # ausserhalb der Bauwerke der geglaettete Spline, im Bauwerk exakt
             # die Deckenlinie (auch fuer collect_dense und alle Knoten)
