@@ -627,12 +627,130 @@ def _structure_decks(slices, all_lon, all_lat, zall, junctions,
     return forced, jz, stats
 
 
+# --- Kreuzungshoehen ----------------------------------------------------------
+JUNCTION_BLEND_M = 100.0       # Laenge, ueber die ein Korridorprofil an die
+                               # Kreuzungshoehe herangefuehrt wird
+JUNCTION_SIGMA_M = 0.5         # Unsicherheit der geschaetzten Kreuzungshoehe
+JUNCTION_GRADE_SIGMA = 0.05    # typische Steigung; koppelt dicht benachbarte
+                               # Kreuzungen (3 m Abstand -> 0,15 m), ab einigen
+                               # 10 m praktisch wirkungslos
+
+
+def _deck_junction_heights(arms, z_known, z_raw, unknown):
+    """Hoehen von Kreuzungen AUF Bruecken/in Tunneln: linear entlang der Bauwerke
+    zwischen den naechsten Stellen mit bekannter Fahrbahnhoehe interpoliert.
+
+    arms     Liste (Kreuzung, Bauwerkslaenge bis zum Gegenpunkt, Gegenpunkt); der
+             Gegenpunkt ist eine andere Kreuzung (Knoten-ID) oder direkt eine Hoehe
+             (float: Widerlager/Portal innerhalb des Korridors)
+    z_known  Hoehen der uebrigen Kreuzungen
+    unknown  gesuchte Kreuzungen
+    Jeder Arm zieht mit 1/Laenge (bei zwei Armen exakt die Gerade dazwischen; bei
+    Verzweigungen der stetige Ausgleich). Ohne jede Verbindung zu einer bekannten
+    Hoehe bleibt die DTM-Hoehe (verschwindend kleines Gewicht)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+    nodes = [n for n in sorted(unknown) if np.isfinite(z_raw[n])]
+    pos = {n: i for i, n in enumerate(nodes)}
+    n = len(nodes)
+    if n == 0:
+        return {}
+    eps = 1e-8
+    diag = np.full(n, eps)
+    rhs = eps * np.array([z_raw[k] for k in nodes])
+    rows, cols, vals = [], [], []
+    for a, length, other in arms:
+        if a not in pos or other == a:
+            continue
+        w = 1.0 / max(length, 1.0)
+        i = pos[a]
+        if isinstance(other, str):
+            if other in pos:
+                diag[i] += w
+                rows.append(i); cols.append(pos[other]); vals.append(-w)
+                continue
+            other = z_known.get(other, float("nan"))
+        if np.isfinite(other):
+            diag[i] += w
+            rhs[i] += w * other
+    A = coo_matrix((np.concatenate([diag, vals]),
+                    (np.concatenate([np.arange(n), rows]).astype(int),
+                     np.concatenate([np.arange(n), cols]).astype(int))), shape=(n, n)).tocsc()
+    sol = np.atleast_1d(spsolve(A, rhs))
+    return {k: float(v) for k, v in zip(nodes, sol)}
+
+
+def _junction_heights(ends, z_raw, fixed):
+    """Hoehen der Kreuzungen aus den Profilen ALLER einmuendenden Korridore.
+
+    ends   Liste (node_a, node_b, L, za, zb, st_a, st_b, has_st): Korridorenden,
+           geglaettete Profilhoehe dort, Bauwerk bis an das Ende a/b, Bauwerk im
+           Korridor
+    z_raw  dict Kreuzung -> rohe DTM-Hoehe
+    fixed  dict Kreuzung -> vorgegebene Hoehe (Deckenlinie aus _structure_decks)
+
+    Eine Kreuzung liegt AUF einem Bauwerk, wenn mindestens zwei einmuendende
+    Korridore dort Bruecke/Tunnel sind; sie behaelt hier ihre DTM-Hoehe und wird
+    danach von _deck_junction_heights interpoliert (die Nachbarprofile tragen dort
+    keine Information ueber die Fahrbahn). Beginnt nur ein Bauwerk an der Kreuzung
+    (Widerlager/Portal), zaehlen die uebrigen Arme.
+    Sonst: laengengewichtetes Mittel der Profile, danach Ausgleich zwischen dicht
+    benachbarten Kreuzungen (kleinste Quadrate).
+    Rueckgabe: (dict Kreuzung -> Hoehe, Menge der Kreuzungen auf Bauwerken)."""
+    from collections import defaultdict
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+
+    arms = defaultdict(list)
+    n_st = defaultdict(int)
+    for a, b, L, za, zb, st_a, st_b, _ in ends:
+        for n, zn, st in ((a, za, st_a), (b, zb, st_b)):
+            if n not in z_raw:
+                continue
+            if st:
+                n_st[n] += 1
+            elif np.isfinite(zn):
+                arms[n].append((min(L, JUNCTION_BLEND_M), zn))
+    on_struct = {n for n in z_raw if n_st[n] >= 2}
+    out = dict(z_raw)
+    out.update(fixed)
+    free = [n for n in z_raw if n not in on_struct and n not in fixed and arms[n]
+            and np.isfinite(z_raw[n])]
+    if not free:
+        return out, on_struct
+    pos = {n: i for i, n in enumerate(free)}
+    est = np.array([np.average([z for _, z in arms[n]], weights=[w for w, _ in arms[n]])
+                    for n in free])
+    w0 = 1.0 / JUNCTION_SIGMA_M ** 2
+    diag = np.full(len(free), w0)
+    rows, cols, vals = [], [], []
+    for a, b, L, _, _, _, _, has_st in ends:
+        if has_st or a == b or a not in pos or b not in pos:
+            continue
+        i, j = pos[a], pos[b]
+        w = 1.0 / (JUNCTION_GRADE_SIGMA * max(L, 1.0)) ** 2
+        diag[i] += w
+        diag[j] += w
+        rows += [i, j]
+        cols += [j, i]
+        vals += [-w, -w]
+    n = len(free)
+    A = coo_matrix((np.concatenate([diag, vals]),
+                    (np.concatenate([np.arange(n), rows]).astype(int),
+                     np.concatenate([np.arange(n), cols]).astype(int))), shape=(n, n)).tocsc()
+    sol = spsolve(A, w0 * est)
+    out.update({n_: float(v) for n_, v in zip(free, sol)})
+    return out, on_struct
+
+
 def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
                                    target_epsg=4839, sample_step_m=5.0,
                                    smooth_rms_m=1.0, debug=False,
                                    collect_dense=False,
                                    global_structures=False,
-                                   struct_debug=None):
+                                   struct_debug=None,
+                                   blend_junctions=True,
+                                   deck_junctions=True):
     """Aufloesungsunabhaengige, sanfte Hoehenzuweisung ueber ein Master-Profil.
 
     Statt das DTM nur an den (Post-Split-)Knoten zu sampeln, wird pro Korridor
@@ -644,7 +762,13 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
     Bogenlaengen-Punkt gelesen. Damit sind die Hoehen ueber alle Linklaengen
     konsistent (kein Auflösungs-Confound), Bare-Earth-Artefakte (Damm/Bruecke)
     werden ueber viele dichte Punkte geglaettet, ohne echtes Terrain zu loeschen.
-    Kreuzungsknoten (Grad != 2) werden direkt (ungeglaettet) gesampelt.
+    Kreuzungsknoten (Grad != 2) bekommen mit blend_junctions=True das Mittel der
+    geglaetteten Profile aller einmuendenden Strassen (_junction_heights), und die
+    Profile laufen exakt auf diese Hoehe zu. Kreuzungen AUF Bruecken/in Tunneln
+    werden mit deck_junctions=True entlang der Bauwerke zwischen den Widerlagern
+    interpoliert (_deck_junction_heights), sonst direkt gesampelt (Talboden/Berg).
+    blend_junctions=False: alle Kreuzungen direkt (ungeglaettet) gesampelt, mit
+    Spruengen zum Nachbarknoten (altes Verhalten, schliesst deck_junctions aus).
     smooth_rms_m <= 0 -> keine Glaettung (nur dichtes Profil, ~Punktwert am Knoten).
 
     Es faellt genau EIN DTM-Zugriff an (alle Punkte gebuendelt). Ersetzt Skript 05
@@ -684,11 +808,22 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
     egeom = {}                   # edge_key -> (LineString, u, v)
     estruct = {}                 # edge_key -> bool (Bruecke/Tunnel, Ganz-Kanten-Tag)
     eivals = {}                  # edge_key -> Anteils-Intervalle aus Detail-Segmenten
+    seen_dir, n_twin = set(), 0
     for k, row in gdf_edges.iterrows():
         u, v = str(row['u']), str(row['v'])
         g = row.geometry
         if g is None or u == v:
             continue
+        # Strassen mit Gegenverkehr stehen als u->v UND v->u in gdf_edges. Beide
+        # Richtungen sind EINE Fahrbahn: ohne Zusammenfassung haette jeder
+        # Durchgangsknoten Grad 4, gaelte als Kreuzung und bekaeme die rohe
+        # DTM-Hoehe (ohne Glaettung und Bauwerkskorrektur). Getrennte Fahrbahnen
+        # haben andere Geometrie und bleiben getrennt.
+        c5 = tuple((round(x, 5), round(y, 5)) for x, y in g.coords)
+        if (v, u, c5[::-1]) in seen_dir:
+            n_twin += 1
+            continue
+        seen_dir.add((u, v, c5))
         egeom[k] = (g, u, v)
         estruct[k] = _is_structure(row)
         eivals[k] = _edge_struct_ivals(row)
@@ -697,6 +832,8 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
 
     deg = {n: len(lst) for n, lst in adj.items()}
     junctions = {n for n, d in deg.items() if d != 2}
+    print(f"  Hoehen: {n_twin} Gegenrichtungen zusammengefasst, "
+          f"{len(junctions)} Kreuzungen/Enden, {len(deg) - len(junctions)} Durchgangsknoten")
     tf = Transformer.from_crs("EPSG:4326", f"EPSG:{target_epsg}", always_xy=True)
 
     # --- Korridore (Kanten in Pfadreihenfolge) aufbauen ---
@@ -829,10 +966,32 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
             z[n] = float(jz[n])          # Kreuzung IM Bauwerk -> Deckenhoehe
         if debug:
             dbg[n] = (float("nan"), float("nan"), False)
-        if collect_dense:
-            lo, la = node_lonlat[n]
-            dense_rows.append((float(lo), float(la), float(z[n])))
 
+    # Bauwerke, die bis an ein Korridorende reichen: Kreuzungen auf Bauwerken
+    # und die Laenge des Bauwerks vom Korridorende bis Widerlager/Portal
+    use_decks = blend_junctions and deck_junctions and forced is None
+    reach = {}           # ci -> (Index erster/letzter Punkt ausserhalb | None)
+    on_deck = set()
+    if use_decks:
+        n_touch = defaultdict(int)
+        for ci, (path_nodes, _, _, n_samp, ss, spans) in enumerate(slices):
+            if not spans:
+                continue
+            m = np.zeros(n_samp, bool)
+            for (a, b) in spans:
+                m[(ss >= a) & (ss <= b)] = True
+            if not (m[0] or m[-1]):
+                continue
+            free = np.flatnonzero(~m)
+            reach[ci] = (bool(m[0]), bool(m[-1]),
+                         (int(free[0]), int(free[-1])) if free.size else None)
+            for n, touch in ((path_nodes[0], m[0]), (path_nodes[-1], m[-1])):
+                if touch and n in junctions and deg[n] != 1:
+                    n_touch[n] += 1
+        on_deck = {n for n, c in n_touch.items() if c >= 2}
+
+    # 1. Durchgang: geglaettetes Profil je Korridor
+    profiles = {}        # ci -> zfun
     for ci, (path_nodes, node_s, start, n_samp, ss, struct_spans) in enumerate(slices):
         zdense = zall[start:start + n_samp].astype(float).copy()
         st_mask = None
@@ -858,6 +1017,17 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
                         j += 1
                     z_a = zdense[i - 1] if (i > 0 and np.isfinite(zdense[i - 1])) else zdense[i]
                     z_b = zdense[j] if (j < N and np.isfinite(zdense[j])) else zdense[j - 1]
+                    # Netz endet AUF dem Bauwerk (Grenzknoten auf einer Bruecke, s.
+                    # cut_graph_at_border): am Ende gibt es keine Fahrbahnhoehe, das
+                    # DTM zeigt Talboden/Wasser. Hoehe des Widerlagers halten.
+                    # Ebenso an Kreuzungen auf dem Bauwerk (Deckenlinie folgt im
+                    # 2. Durchgang, hier nur: Talboden nicht in den Spline).
+                    open_a = i == 0 and (deg.get(path_nodes[0]) == 1 or path_nodes[0] in on_deck)
+                    open_b = j == N and (deg.get(path_nodes[-1]) == 1 or path_nodes[-1] in on_deck)
+                    if open_b and not open_a:
+                        z_b = z_a
+                    elif open_a and not open_b:
+                        z_a = z_b
                     if np.isfinite(z_a) and np.isfinite(z_b):
                         zdense[i:j] = np.linspace(z_a, z_b, j - i)
                     i = j
@@ -905,7 +1075,92 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
             put = st_mask & np.isfinite(zdense)
             z_grid[put] = zdense[put]
             zfun = lambda q, _a=ss, _b=z_grid: float(np.interp(q, _a, _b))
+        profiles[ci] = zfun
+
+    # --- Kreuzungshoehen aus allen einmuendenden Profilen ---
+    if blend_junctions:
+        ends = []
+        for ci, zfun in profiles.items():
+            path_nodes, _, _, _, ss, spans = slices[ci]
+            Lc = float(ss[-1])
+            tol = max(1.0, float(sample_step_m)) if not use_decks else 1e-6
+            ends.append((path_nodes[0], path_nodes[-1], Lc, zfun(0.0), zfun(Lc),
+                         any(a <= tol for a, _ in spans) and deg[path_nodes[0]] != 1,
+                         any(b >= Lc - tol for _, b in spans) and deg[path_nodes[-1]] != 1,
+                         bool(spans)))
+        z_raw = {n: z[n] for n in direct_nodes if n in junctions}
+        fixed = {n: v for n, v in z_raw.items() if n in jz and np.isfinite(jz[n])}
+        zj, on_struct = _junction_heights(ends, z_raw, fixed)
+        if use_decks:
+            arms = []
+            for ci, (ta, tb, free) in reach.items():
+                if ci not in profiles:
+                    continue
+                path_nodes, ss = slices[ci][0], slices[ci][4]
+                a, b, Lc = path_nodes[0], path_nodes[-1], float(ss[-1])
+                if free is None:         # Bauwerk ueber den ganzen Korridor
+                    if deg[b] != 1 and b in junctions:
+                        arms.append((a, Lc, b))
+                    if deg[a] != 1 and a in junctions:
+                        arms.append((b, Lc, a))
+                else:
+                    if ta:
+                        s0 = float(ss[free[0]])
+                        arms.append((a, s0, profiles[ci](s0)))
+                    if tb:
+                        s1 = float(ss[free[1]])
+                        arms.append((b, Lc - s1, profiles[ci](s1)))
+            zj.update(_deck_junction_heights(arms, zj, z_raw, on_struct))
+            # Netzende auf einem Bauwerk, das an einer Kreuzung auf dem Bauwerk haengt
+            for ci, (_, _, free) in reach.items():
+                a, b = slices[ci][0][0], slices[ci][0][-1]
+                if free is None and a in zj and b in zj:
+                    if deg[b] == 1 and deg[a] != 1:
+                        zj[b] = zj[a]
+                    elif deg[a] == 1 and deg[b] != 1:
+                        zj[a] = zj[b]
+        dj = np.array([abs(zj[n] - z_raw[n]) for n in z_raw if np.isfinite(z_raw[n])])
+        if dj.size:
+            print(f"  Kreuzungshoehen: {len(z_raw)} Kreuzungen, {len(on_struct)} auf Bauwerken "
+                  f"({'interpoliert' if use_decks else 'unveraendert'}); Aenderung Mittel {dj.mean():.2f} m, "
+                  f"p99 {np.percentile(dj, 99):.2f} m, max {dj.max():.2f} m")
+        z.update(zj)
+
+    if collect_dense:
+        for n in direct_nodes:
+            lo, la = node_lonlat[n]
+            dense_rows.append((float(lo), float(la), float(z[n])))
+
+    # 2. Durchgang: Profile an die Kreuzungshoehen anschliessen und auswerten
+    for ci, zfun in profiles.items():
+        path_nodes, node_s, start, n_samp, ss, struct_spans = slices[ci]
+        interior = [n for n in path_nodes if n not in junctions]
         st = bool(struct_spans); Lc = float(ss[-1])
+        if blend_junctions:
+            # Das Profil endet exakt auf der Kreuzungshoehe; der Versatz klingt
+            # ueber JUNCTION_BLEND_M linear ab (kein Sprung am letzten Link).
+            d0, d1 = (z[n] - zfun(q) if n in junctions else 0.0
+                      for n, q in ((path_nodes[0], 0.0), (path_nodes[-1], Lc)))
+            d0, d1 = (d if np.isfinite(d) else 0.0 for d in (d0, d1))
+            B = min(Lc, JUNCTION_BLEND_M)
+            zfun = (lambda q, _f=zfun, _d0=d0, _d1=d1, _B=B, _L=Lc:
+                    _f(q) + _d0 * max(0.0, 1.0 - q / _B)
+                    + _d1 * max(0.0, 1.0 - (_L - q) / _B))
+            if ci in reach:
+                # Bauwerk am Korridorende: Gerade von der Kreuzungshoehe bis zum
+                # Widerlager/Portal bzw. bis zur Kreuzung am anderen Ende
+                ta, tb, free = reach[ci]
+                za, zb = z.get(path_nodes[0], float("nan")), z.get(path_nodes[-1], float("nan"))
+                xp, fp = [0.0, Lc], [za, zb]
+                s_lo, s_hi = 0.0, Lc
+                if free is not None:
+                    s_lo = float(ss[free[0]]) if ta else 0.0
+                    s_hi = float(ss[free[1]]) if tb else Lc
+                    xp, fp = [0.0, s_lo, s_hi, Lc], [za, zfun(s_lo), zfun(s_hi), zb]
+                if np.all(np.isfinite(fp)):
+                    zfun = (lambda q, _f=zfun, _x=xp, _y=fp, _lo=s_lo, _hi=s_hi, _full=free is None:
+                            float(np.interp(q, _x, _y)) if (_full or q < _lo or q > _hi)
+                            else _f(q))
         for n in interior:
             z[n] = zfun(node_s[n])
             if debug:
