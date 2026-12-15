@@ -10,6 +10,14 @@ import datetime as _dt
 GEOFABRIK_GERMANY_URL = "https://download.geofabrik.de/europe/germany-latest.osm.pbf"
 DEFAULT_HIGHWAY_FILTER = '["highway"~"motorway|motorway_link|trunk|trunk_link|primary|primary_link"]'
 
+# Staatsgrenze Deutschland (OSM-Relation, admin_level=2, inkl. Hoheitsgewaesser).
+GERMANY_BORDER_RELATION = 51477
+# Grenzknoten: vorhandener OSM-Knoten wird bis zu diesem Abstand zur Grenze genutzt,
+# sonst wird am Schnittpunkt ein neuer eingefuegt.
+BORDER_SNAP_M = 0.5
+# IDs neuer Grenzknoten, weit oberhalb der vergebenen OSM-Knoten-IDs (~1e10).
+BORDER_NODE_ID_BASE = 9_000_000_000_000
+
 
 def _highway_regex_from_filter(highway_types):
     """Overpass-Filter '["highway"~"a|b|c"]' -> kompilierter Regex ueber den highway-Wert.
@@ -523,23 +531,161 @@ def _sort_detailed_by_merged(gdf_edges_simplified, gdf_edges_detailed):
     return result_gdf, missing
 
 
-def _build_region_merged(fetch, label, output_file_simplified, output_file_detailed_sorted):
+def load_border_polygon(pbf_path, relation_id=GERMANY_BORDER_RELATION):
+    """Liest eine Grenzrelation aus dem PBF und setzt sie zu einem (Multi-)Polygon
+    in EPSG:4326 zusammen (gleicher Datenstand wie das Strassennetz). Bricht ab,
+    wenn die Relation im Extrakt fehlt oder unvollstaendig ist."""
+    import osmium
+    from shapely.geometry import LineString
+    from shapely.ops import polygonize_full, unary_union
+
+    roles = {}
+    for rel in osmium.FileProcessor(pbf_path, osmium.osm.RELATION).with_filter(
+            osmium.filter.IdFilter([relation_id])):
+        roles = {m.ref: m.role for m in rel.members if m.type == "w"}
+    if not roles:
+        raise ValueError(f"Grenzrelation {relation_id} nicht in {pbf_path} enthalten "
+                         "(anderes Land? --border-relation anpassen, 0 = kein Grenzschnitt)")
+    way_nodes = {w.id: [n.ref for n in w.nodes]
+                 for w in osmium.FileProcessor(pbf_path, osmium.osm.WAY).with_filter(
+                     osmium.filter.IdFilter(roles.keys()))}
+    need = {n for refs in way_nodes.values() for n in refs}
+    xy = {n.id: (n.location.lon, n.location.lat)
+          for n in osmium.FileProcessor(pbf_path, osmium.osm.NODE).with_filter(
+              osmium.filter.IdFilter(need))}
+    if len(way_nodes) < len(roles) or len(xy) < len(need):
+        raise ValueError(f"Grenzrelation {relation_id} im Extrakt unvollstaendig: "
+                         f"{len(way_nodes)}/{len(roles)} Ways, {len(xy)}/{len(need)} Knoten")
+
+    def _polygon(inner):
+        lines = [LineString([xy[n] for n in refs]) for w, refs in way_nodes.items()
+                 if (roles[w] == "inner") == inner]
+        polys, dangles, cuts, invalid = polygonize_full(unary_union(lines))
+        if not (dangles.is_empty and cuts.is_empty and invalid.is_empty):
+            raise ValueError(f"Grenzrelation {relation_id}: Ringe nicht geschlossen")
+        return unary_union(polys)
+
+    polygon = _polygon(inner=False)
+    if any(r == "inner" for r in roles.values()):
+        polygon = polygon.difference(_polygon(inner=True))
+    return polygon
+
+
+def cut_graph_at_border(G, polygon, snap_m=BORDER_SNAP_M, metric_epsg=4839):
+    """Schneidet den DETAILgraphen (simplify=False, EPSG:4326) exakt an der Grenze ab.
+
+    Fuer jedes Segment mit einem Ende innen und einem aussen:
+      1. liegt ein Endknoten <= snap_m an der Grenze, wird er Grenzknoten,
+      2. sonst wird am Schnittpunkt ein neuer Knoten eingefuegt (beide
+         Fahrtrichtungen teilen ihn sich).
+    Danach entfaellt alles jenseits der Grenze. Grenzknoten tragen das Attribut
+    `border` ("osm" oder "neu"); osmnx kann das nicht selbst (truncate_by_edge
+    endet am letzten Knoten vor bzw. am ersten hinter der Grenze).
+    Rueckgabe: neuer Graph."""
+    import numpy as np
+    import shapely
+    from pyproj import Transformer
+
+    tf = Transformer.from_crs(4326, metric_epsg, always_xy=True).transform
+    ids = list(G.nodes)
+    lon = np.array([G.nodes[n]["x"] for n in ids], dtype=float)
+    lat = np.array([G.nodes[n]["y"] for n in ids], dtype=float)
+    shapely.prepare(polygon)
+    inside = dict(zip(ids, shapely.intersects_xy(polygon, lon, lat)))
+
+    # Grenzlinie in kurze Stuecke zerlegen (schnelle raeumliche Suche)
+    pieces = []
+    for line in shapely.get_parts(shapely.boundary(polygon)):
+        c = shapely.get_coordinates(line)
+        pieces += [shapely.LineString(c[i:i + 101]) for i in range(0, len(c) - 1, 100)]
+    pieces_m = [shapely.LineString(np.column_stack(tf(*shapely.get_coordinates(g).T)))
+                for g in pieces]
+    tree, tree_m = shapely.STRtree(pieces), shapely.STRtree(pieces_m)
+
+    def _dist_m(n):
+        p = shapely.Point(tf(G.nodes[n]["x"], G.nodes[n]["y"]))
+        return pieces_m[tree_m.nearest(p)].distance(p)
+
+    crossing = [(u, v, k) for u, v, k in G.edges(keys=True) if inside[u] != inside[v]]
+    G = G.copy()
+    border, new_at = {}, {}
+    for pair in sorted({(min(u, v), max(u, v)) for u, v, _ in crossing}):
+        dists = {n: _dist_m(n) for n in pair}
+        near = min(pair, key=lambda n: (dists[n], n))
+        if dists[near] <= snap_m:
+            border[near] = "osm"
+            continue
+        n_in, n_out = pair if inside[pair[0]] else pair[::-1]
+        a = shapely.Point(G.nodes[n_in]["x"], G.nodes[n_in]["y"])
+        seg = shapely.LineString([a, (G.nodes[n_out]["x"], G.nodes[n_out]["y"])])
+        pts = [q for i in tree.query(seg, predicate="intersects")
+               for q in shapely.points(shapely.get_coordinates(seg.intersection(pieces[i])))]
+        p = min(pts, key=a.distance)       # von innen gesehen erster Schnittpunkt
+        nid = BORDER_NODE_ID_BASE + len(new_at)
+        if nid in G:
+            raise ValueError(f"Knoten-ID {nid} bereits vergeben")
+        G.add_node(nid, x=p.x, y=p.y, street_count=1)
+        new_at[pair], border[nid], inside[nid] = nid, "neu", True
+
+    for u, v, k in crossing:
+        nid = new_at.get((min(u, v), max(u, v)))
+        if nid is None:
+            continue                       # Grenzknoten ist u oder v selbst
+        data = dict(G.edges[u, v, k])
+        n_in = u if inside[u] else v
+        data["length"] = float(ox.distance.great_circle(
+            G.nodes[n_in]["y"], G.nodes[n_in]["x"], G.nodes[nid]["y"], G.nodes[nid]["x"]))
+        a, b = (u, nid) if inside[u] else (nid, v)
+        G.add_edge(a, b, key=k, **data)
+
+    n0 = G.number_of_nodes()
+    G.remove_nodes_from([n for n in list(G.nodes) if not inside[n] and n not in border])
+    # Segmente, die zwischen zwei Grenzknoten aussen verlaufen
+    for u, v, k in [e for e in G.edges(keys=True) if e[0] in border and e[1] in border]:
+        mid = ((G.nodes[u]["x"] + G.nodes[v]["x"]) / 2, (G.nodes[u]["y"] + G.nodes[v]["y"]) / 2)
+        if not shapely.intersects_xy(polygon, *mid):
+            G.remove_edge(u, v, k)
+    G.remove_nodes_from([n for n in border if n in G and G.degree(n) == 0])
+    for n, kind in border.items():
+        if n in G:
+            G.nodes[n]["border"] = kind
+    kinds = [d["border"] for _, d in G.nodes(data=True) if "border" in d]
+    print(f"Grenzschnitt: {len(kinds)} Grenzknoten ({kinds.count('osm')} aus OSM, "
+          f"{kinds.count('neu')} neu eingefuegt), {n0 - G.number_of_nodes()} Knoten entfernt")
+    return G
+
+
+def _build_region_merged(fetch, label, output_file_simplified, output_file_detailed_sorted,
+                         border_polygon=None):
     """Pipeline-Pfad 'merged': OSM nur EINMAL einlesen (Detailgraph), den
     simplified-Graphen daraus ableiten und die Zuordnung aus osmnx uebernehmen.
 
     Aequivalent zum Altpfad bei der Graphbildung: graph_from_xml(simplify=True,
-    retain_all=False) macht intern genau largest_component -> simplify_graph."""
+    retain_all=False) macht intern genau largest_component -> simplify_graph.
+
+    `border_polygon`: Netz vor dem Vereinfachen exakt an dieser Grenze abschneiden
+    (cut_graph_at_border); Grenzknoten bleiben beim Vereinfachen erhalten und
+    stehen in <output_file_simplified>_border_nodes.csv."""
     print(f"Lade detailliertes Straßennetz für: {label}")
     G = fetch(simplify=False, retain_all=True, truncate_by_edge=True)
+    if border_polygon is not None:
+        G = cut_graph_at_border(G, border_polygon)
     gdf_nodes_detailed, gdf_edges_detailed = ox.convert.graph_to_gdfs(
         G, nodes=True, edges=True, node_geometry=True, fill_edge_geometry=True)
 
     print("Leite vereinfachtes Straßennetz ab (groesste Komponente, simplify, track_merged)...")
     G = ox.truncate.largest_component(G, strongly=False)
-    G = ox.simplification.simplify_graph(G, track_merged=True)
+    G = ox.simplification.simplify_graph(
+        G, track_merged=True,
+        node_attrs_include=["border"] if border_polygon is not None else None)
     gdf_nodes_simplified, gdf_edges_simplified = ox.convert.graph_to_gdfs(
         G, nodes=True, edges=True, node_geometry=True, fill_edge_geometry=True)
     del G
+    if border_polygon is not None:
+        b = gdf_nodes_simplified[gdf_nodes_simplified["border"].notna()]
+        pd.DataFrame({"node_id": b.index, "lon": b.geometry.x, "lat": b.geometry.y,
+                      "quelle": b["border"]}).to_csv(
+            f"{output_file_simplified}_border_nodes.csv", index=False)
 
     gdf_nodes_simplified = _round_geoms_5(gdf_nodes_simplified.to_crs(epsg=4326), "Point")
     gdf_edges_simplified = _round_geoms_5(gdf_edges_simplified.to_crs(epsg=4326), "LineString")
@@ -567,7 +713,8 @@ def _build_region_merged(fetch, label, output_file_simplified, output_file_detai
 
 def build_region(area="Germany", bbox=None, out_prefix=None,
                  highway_types=DEFAULT_HIGHWAY_FILTER,
-                 sort_impl="merged", pbf_path=None, filtered_osm=None):
+                 sort_impl="merged", pbf_path=None, filtered_osm=None,
+                 border_relation=None):
     """Laedt OSM-Strassennetz (simplified + detailed) fuer eine Region und schreibt
     zwei GPKGs (simplified + detailed_sorted). Region entweder per Ortsname `area`
     ODER `bbox`=(west, south, east, north). `out_prefix` bestimmt die Ausgabepfade
@@ -580,9 +727,14 @@ def build_region(area="Germany", bbox=None, out_prefix=None,
     - `pbf_path` gesetzt: lokaler OSM-Extrakt (z. B. Geofabrik, s. download_geofabrik),
       per filter_pbf_to_osm auf `highway_types` gefiltert (Datei `filtered_osm`,
       Default <pbf_path ohne Endung>_highways.osm.bz2), dann ox.graph_from_xml.
-      Gebietsgrenze ist dann der Zuschnitt des Extrakts (Geofabrik: grenzkreuzende
-      Ways bleiben vollstaendig, entspricht truncate_by_edge=True); `area`/`bbox`
-      dienen nur noch der Benennung."""
+      Gebietsgrenze ist dann der Zuschnitt des Extrakts (Geofabrik: reicht einige
+      km ueber die Staatsgrenze hinaus, grenzkreuzende Ways bleiben vollstaendig);
+      `area`/`bbox` dienen nur noch der Benennung.
+
+    `border_relation`: OSM-ID einer Grenzrelation im PBF. Das Netz endet dann exakt
+    an dieser Grenze, mit Knoten auf der Grenze (nur PBF + sort_impl="merged")."""
+    if border_relation and (pbf_path is None or sort_impl != "merged"):
+        raise ValueError("border_relation braucht pbf_path und sort_impl='merged'")
     if out_prefix is None:
         base = (area.split(',')[0].lower() if area else "region")
         out_prefix = f"data/{base}"
@@ -636,7 +788,9 @@ def build_region(area="Germany", bbox=None, out_prefix=None,
     # Sortierschleifen (vergeben Segmente doppelt bzw. verlieren welche; nur noch
     # zur Reproduktion alter Netze).
     if sort_impl == "merged":
-        _build_region_merged(_fetch, area or bbox, output_file_simplified, output_file_detailed_sorted)
+        border_polygon = load_border_polygon(pbf_path, border_relation) if border_relation else None
+        _build_region_merged(_fetch, area or bbox, output_file_simplified, output_file_detailed_sorted,
+                             border_polygon)
         return
 
     print(f"Lade vereinfachtes Straßennetz für: {area or bbox}")
@@ -916,12 +1070,16 @@ if __name__ == "__main__":
     parser.add_argument("--sort-impl", choices=["merged", "fast", "legacy"], default="merged",
                         help="merged (Default): exakte Zuordnung ueber osmnx merged_edges; "
                              "fast/legacy: alte Sortierschleifen (nur Reproduktion)")
+    parser.add_argument("--border-relation", type=int, default=GERMANY_BORDER_RELATION,
+                        help="OSM-Grenzrelation, an der das Netz exakt endet (nur pbf + merged); "
+                             "0 = kein Grenzschnitt. Default: Deutschland")
     args = parser.parse_args()
 
     if args.source == "pbf":
         pbf = download_geofabrik(args.pbf_url, args.pbf)
         build_region(area=args.area, out_prefix=args.out_prefix, highway_types=args.highway_filter,
-                     pbf_path=pbf, filtered_osm=args.filtered_osm, sort_impl=args.sort_impl)
+                     pbf_path=pbf, filtered_osm=args.filtered_osm, sort_impl=args.sort_impl,
+                     border_relation=args.border_relation if args.sort_impl == "merged" else None)
     else:
         build_region(area=args.area, out_prefix=args.out_prefix, highway_types=args.highway_filter,
                      sort_impl=args.sort_impl)
