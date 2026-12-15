@@ -6,7 +6,8 @@ Routen wird das Höhenergebnis der Pipeline an ALLEN befahrenen Stellen gegen di
 gemessenen Höhen gehalten, mit Schwerpunkt Brücken und Tunnel.
 
 Referenzflächen (--ref):
-  dense_V2  germany_dense_heights_V2.zip  (Standard; dichtes, geglättetes,
+  net_V8    aktuelles MATSim-Netz (Standard)
+  dense_V2  germany_dense_heights_V2.zip  (dichtes, geglättetes,
             bauwerks-linearisiertes Fahrbahnprofil der Pipeline, ~5 m Raster)
   net_V2 / net_V1 / net_V0   die MATSim-Netze (250-m-Links) — zeigen zusätzlich
             den Diskretisierungsverlust, net_V1/V0 sind die Stände VOR dem
@@ -24,7 +25,7 @@ Stelle liefern die Wiederholstreuung = empirischer Messrauschboden.
 DATENSCHUTZ: Ein-/Ausgaben nur in gitignorten data/-Ordnern, stdout nur Aggregate.
 
 Aufruf:
-  python network_elevation_vs_telemetry.py --ref dense_V2 --plot-top 12
+  python network_elevation_vs_telemetry.py --ref net_V8
   python network_elevation_vs_telemetry.py --ref net_V1     # Vintage-Vergleich
 """
 import argparse
@@ -48,7 +49,7 @@ except Exception:
 
 _SCRIPT_DIR = Path(__file__).parent
 _NETGEN = _SCRIPT_DIR.parents[2] / "MATSim-MPM-netgen" / "python" / "network-generation"
-DETAILED_GPKG = _NETGEN / "data" / "germany_detailed_sorted_DF.gpkg"
+DETAILED_GPKG = _SCRIPT_DIR / "data" / "germany_V6_detailed_sorted_DF.gpkg"  # Basis von V8
 CORPUS = _SCRIPT_DIR / "data" / "telemetry_elev_corpus" / "corpus.parquet"
 OUT_ROOT = _SCRIPT_DIR / "data" / "network_elev_vs_telemetry"
 
@@ -58,7 +59,10 @@ REFS = {
     # net_V2 gegen net_V3 quantifiziert den Fix am produktiven Netz.
     # V4 (2026-10-19) = Neubau aus Geofabrik-PBF (OSM 2026-10-17) nach Datenverlust;
     # Hoehenpipeline identisch zu V3 (dense-Abgleich: MAE 1 cm, 99,99 % <= 2 m).
-    "net_V4": ("net", _NETGEN / "data" / "germany_network_250m_V4.xml.gz"),
+    # V8 (2026-12-15) = gleicher OSM-Stand, fehlende Kanten ergaenzt, an der
+    # Staatsgrenze abgeschnitten, Kreuzungs- und Bauwerkshoehen korrigiert.
+    "net_V8": ("net", _SCRIPT_DIR / "data" / "germany_network_250m_V8.xml.gz"),
+    "net_V4": ("net", _SCRIPT_DIR / "data" / "germany_network_250m_V4.xml.gz"),
     "net_V3": ("net", _NETGEN / "data" / "germany_network_250m_V3.xml.gz"),
     "net_V2": ("net", _NETGEN / "data" / "germany_network_250m_V2.xml.gz"),
     "net_V1": ("net", _NETGEN / "data" / "germany_network_250m_V1.xml.gz"),
@@ -489,7 +493,7 @@ def summarize(P, C, G, min_passes, ref, path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ref", default="dense_V2", choices=sorted(REFS))
+    ap.add_argument("--ref", default="net_V8", choices=sorted(REFS))
     ap.add_argument("--min-passes", type=int, default=3)
     ap.add_argument("--limit-trips", type=int, default=0)
     args = ap.parse_args()

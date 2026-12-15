@@ -48,17 +48,39 @@ Run the scripts in order to regenerate all intermediate and output files:
 05_smooth_matsim_network.py
     → Germany_max_*_smoothened_*.xml.gz
 ```
-## Tracked network: `germany_network_250m_V4.xml.gz`
+## Tracked network: `germany_network_250m_V8.xml.gz`
 
-The only generated file kept in git is the current Germany network
-`germany_network_250m_V4.xml.gz` (32 MB, 484,010 nodes with z, 735,129 links,
-max link length 250 m, EPSG:4839). Built on 2026-10-19 by Script 01 (Geofabrik
-extract `germany-latest.osm.pbf`, OSM data as of 2026-10-17) and Script 04
-(DTM Germany 20m v3b by Sonny, corridor smoothing, bridge/tunnel linearisation).
-The dense roadway height profile `germany_dense_heights_V4.csv` (432 MB) and the
-GPKGs are not tracked; regenerate them with the pipeline.
+Current Germany network: 32 MB, 481,733 nodes (all with z), 727,634 links,
+115,842 km, EPSG:4839. Built on 2026-12-15 from the Geofabrik extract
+`germany-latest.osm.pbf` (OSM data as of 2026-10-17) and the DTM Germany 20m v3b
+by Sonny. Target link length is 250 m; about 32,400 links are longer (up to
+3.5 km) because single OSM segments are not split.
 
-**License / attribution:** the network is derived from OpenStreetMap data,
+```
+python 01_save_filtered_osm_locally.py --out-prefix data/germany_V6
+python 04_build_matsim_network_from_local_osm_and_kdtree.py --area Germany \
+    --max-length 250 --version V8 \
+    --simplified-gpkg data/germany_V6_simplified_DF.gpkg \
+    --detailed-gpkg data/germany_V6_detailed_sorted_DF.gpkg \
+    --output data/germany_network_250m_V8.xml.gz \
+    --dense-heights-csv data/germany_dense_heights_V8.csv
+```
+
+V6 and V7 only differ from V8 in node heights, so V8 uses the V6 GPKGs. The GPKGs,
+`germany_dense_heights_V8.csv` and the list of border nodes
+(`germany_V6_simplified_DF_border_nodes.csv`) are not tracked.
+
+Changes compared to V4:
+- Roads that were missing because of broken detail chains are included.
+- The network ends exactly at the national border, with a node on the border.
+- Two-way roads are smoothed and bridge/tunnel-corrected like one-way roads.
+- Junction heights are derived from the profiles of all adjoining roads. Junctions
+  on bridges or in tunnels are interpolated along the structure.
+
+`germany_network_250m_V4.xml.gz` stays in git for reproducibility only. It misses
+roads (about 1,100 km of links) and should not be used for new work.
+
+**License / attribution:** the networks are derived from OpenStreetMap data,
 © OpenStreetMap contributors, licensed under the Open Database License (ODbL),
 https://www.openstreetmap.org/copyright. Elevations come from the DTM by Sonny
 (https://sonny.4lima.de/, CC BY 4.0).
