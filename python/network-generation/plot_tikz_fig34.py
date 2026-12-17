@@ -35,7 +35,7 @@ def paare(xs, ys, dx=2, dy=2, je_zeile=5):
                      for i in range(0, len(p), je_zeile))
 
 
-def schreibe_fig3(df, knee, cand, pfad):
+def schreibe_fig3(df, knee, cand, pfad, ref=250):
     """Einzeilige Kernfigur (User-Entscheid 2026-08-27): relative
     Verbrauchs-Aufloesungs-Kurven (3 Sektionen, log-x, horizontaler
     Knie-Boxplot auf der Linklaengen-Achse). Spannen-Panel entfernt
@@ -55,8 +55,8 @@ def schreibe_fig3(df, knee, cand, pfad):
         return float(v.iloc[0])
 
     def rel_kurve(sec):
-        e250 = cons(sec, "loaded", 250)
-        return [(L, (cons(sec, "loaded", L) / e250 - 1.0) * 100.0)
+        e_ref = cons(sec, "loaded", ref)
+        return [(L, (cons(sec, "loaded", L) / e_ref - 1.0) * 100.0)
                 for L in laengen]
 
     # Nur drei repraesentative Kurven (User-Entscheid 2026-08-04):
@@ -126,7 +126,7 @@ def schreibe_fig3(df, knee, cand, pfad):
   height=3.3cm, xmode=log, xmin=47, xmax=1060,
   xtick={{50,100,250,500,1000}}, xticklabels={{50,100,250,500,1000}},
   minor xtick={{}}, xlabel={{Maximum link length (m)}},
-  ylabel={{Consumption deviation\\\\from 250\\,m grid (\\%)}},
+  ylabel={{Consumption deviation\\\\from {ref}\\,m grid (\\%)}},
   ylabel style={{align=center}}, ylabel shift=-3pt,
   ymin={y2min:.1f}, ymax={y2max:.1f},
   legend style={{at={{(0.02,0.03)}}, anchor=south west}}]
