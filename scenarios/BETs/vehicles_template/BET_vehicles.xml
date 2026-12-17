@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Startvorlage: batterieelektrischer Sattelzug (VECTO-Gruppe 5) für MATSim-MPM.
+  Erklärungen und Einschränkungen: README.md im selben Ordner.
+
+  ANPASSEN = vom Nutzer festzulegen. Alle anderen Werte können zunächst so bleiben.
+-->
+<vehicleDefinitions xmlns="http://www.matsim.org/files/dtd"
+                    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                    xsi:schemaLocation="http://www.matsim.org/files/dtd http://www.matsim.org/files/dtd/vehicleDefinitions_v2.0.xsd">
+
+	<!-- Pro Beladung einen eigenen vehicleType anlegen (Block kopieren, id und payload ändern). -->
+	<vehicleType id="BET_G5">
+		<description>BET Sattelzug, VECTO-Gruppe 5</description>
+
+		<!-- ANPASSEN: Höchstgeschwindigkeit [m/s]. Startwert 22.22 m/s = 80 km/h.
+		     Gilt für Verbrauch, QSim und Router. -->
+		<maximumVelocity meterPerSecond="22.22"/>
+
+		<engineInformation>
+			<attributes>
+				<attribute name="HbefaTechnology" class="java.lang.String">electricity</attribute>
+				<!-- Der Router lädt nur an Ladern vom Typ DC_fast (Pause) und DC_slow (Nachtruhe). -->
+				<attribute name="chargerTypes" class="java.util.Arrays$ArrayList">["DC_fast","DC_slow","DC","default"]</attribute>
+
+				<!-- ANPASSEN: Batteriekapazität [kWh]. Begrenzt auch die Ladeleistung, siehe README. -->
+				<attribute name="energyCapacityInKWhOrLiters" class="java.lang.Double">279.0</attribute>
+
+				<!-- ANPASSEN: Zuladung [kg]. 0.0 = Leerfahrt. -->
+				<attribute name="payload" class="java.lang.Double">0.0</attribute>
+
+				<!-- Leermasse Zugmaschine + Auflieger [kg] -->
+				<attribute name="mass" class="java.lang.Double">16000.0</attribute>
+				<!-- Maximale Antriebsleistung [W] -->
+				<attribute name="maxMotorPowerW" class="java.lang.Double">407000.0</attribute>
+
+				<!-- Luftwiderstand CdxA [m²] und Rollwiderstandsbeiwert [-].
+				     Werden derzeit von calibration_params.properties überschrieben, siehe README. -->
+				<attribute name="cdXA" class="java.lang.Double">5.79</attribute>
+				<attribute name="rollingC" class="java.lang.Double">0.0048</attribute>
+			</attributes>
+		</engineInformation>
+	</vehicleType>
+
+	<!-- Ein Eintrag pro Lkw. Die id muss der Personen-ID in der Plans-Datei entsprechen. -->
+	<vehicle id="1" type="BET_G5">
+		<attributes>
+			<!-- Ladestand zu Simulationsbeginn [0 bis 1] -->
+			<attribute name="initialSoc" class="java.lang.Double">1.0</attribute>
+		</attributes>
+	</vehicle>
+
+</vehicleDefinitions>

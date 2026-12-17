@@ -48,6 +48,7 @@ import org.matsim.core.router.RoutingModule;
 import org.matsim.core.router.RoutingRequest;
 import org.matsim.core.router.util.LeastCostPathCalculator;
 import org.matsim.core.router.util.TravelTime;
+import org.matsim.mpm.LinkSpeedFactor;
 import org.matsim.facilities.Facility;
 import org.matsim.vehicles.Vehicle;
 
@@ -104,7 +105,8 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     private static final double CHARGER_SELECTION_MAX_DETOUR = 10_000.0; // 10 km in meters — max allowed detour for charger candidate selection
     private static final double CHARGER_MIN_SEGMENT_TIME = 4.0 * 3600; // 4h — don't stop too early in segment
     private static final double CHARGER_MAX_SEGMENT_TIME = 5.0 * 3600; // 5h — max grace beyond 4.5h limit
-    static final double MAX_VEHICLE_SPEED = 18.056; // in m/s (65 km/h)
+    /** Nur noch Rückfallwert für Personen ohne E-Fahrzeug; BETs nutzen maximumVelocity ihres VehicleType. */
+    static final double DEFAULT_MAX_VEHICLE_SPEED = 18.056; // in m/s (65 km/h)
     private static final double MAX_FAST_SOC = 0.9; // Schnellladen nur bis 90% SoC
     /** Safety buffer added to energy-stop charging to absorb extra consumption caused by the
      *  off-route charger detour. Max detour = 10 km × 4320 J/m ≈ 43 MJ → 50 MJ gives margin. */
@@ -240,7 +242,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                 // This avoids a separate timing stop a few minutes later.
                 if ("Energy".equals(stopReason)) {
                     double timeToStop = 0.0;
-                    for (Map.Entry<Link, Double> ttEntry : estimateTravelTime(remainingBasicLeg).entrySet()) {
+                    for (Map.Entry<Link, Double> ttEntry : estimateTravelTime(ev, remainingBasicLeg).entrySet()) {
                         timeToStop += ttEntry.getValue();
                         if (ttEntry.getKey().equals(stopLocation)) break;
                     }
@@ -573,7 +575,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                                    double initialEnergy, boolean firstIsRest,
                                    double timeAlreadyDrivenInSegment) {
         Map<Link, Double> estimatedEnergyConsumption = estimateConsumption(ev, basicLeg);
-        Map<Link, Double> estimatedTravelTime = estimateTravelTime(basicLeg);
+        Map<Link, Double> estimatedTravelTime = estimateTravelTime(ev, basicLeg);
 
         double totalConsumption = estimatedEnergyConsumption.values().stream()
                 .mapToDouble(Double::doubleValue).sum();
@@ -836,7 +838,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         double linkEnterTime = basicLeg.getDepartureTime().seconds();
         for (Link l : links) {
             //double travelT = travelTime.getLinkTravelTime(l, basicLeg.getDepartureTime().seconds(), null, null);
-            double travelT = l.getLength() / Math.min(MAX_VEHICLE_SPEED, l.getFreespeed());
+            double travelT = l.getLength() / (Math.min(maxVehicleSpeed(ev), l.getFreespeed()) * LinkSpeedFactor.of(l));
 
             double consumption = driveEnergyConsumption.calcEnergyConsumption(l, travelT, linkEnterTime)
                     + auxEnergyConsumption.calcEnergyConsumption(basicLeg.getDepartureTime().seconds(), travelT, l.getId());
@@ -847,13 +849,18 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         return consumptions;
     }
 
-    private Map<Link, Double> estimateTravelTime(Leg basicLeg) {
+    /** Höchstgeschwindigkeit des Fahrzeugs [m/s], identisch zur Begrenzung in der QSim. */
+    static double maxVehicleSpeed(ElectricVehicleSpecification ev) {
+        return ev.getMatsimVehicle().getType().getMaximumVelocity();
+    }
+
+    private Map<Link, Double> estimateTravelTime(ElectricVehicleSpecification ev, Leg basicLeg) {
         NetworkRoute route = (NetworkRoute)basicLeg.getRoute();
         List<Link> links = NetworkUtils.getLinks(network, route.getLinkIds());
         Map<Link, Double> travelTimes = new LinkedHashMap<>();
         for (Link l : links) {
             //double travelT = travelTime.getLinkTravelTime(l, basicLeg.getDepartureTime().seconds(), null, null);
-            double travelT = l.getLength() / Math.min(MAX_VEHICLE_SPEED, l.getFreespeed());
+            double travelT = l.getLength() / (Math.min(maxVehicleSpeed(ev), l.getFreespeed()) * LinkSpeedFactor.of(l));
             travelTimes.put(l, travelT);
         }
         return travelTimes;
