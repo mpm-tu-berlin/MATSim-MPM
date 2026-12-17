@@ -1,5 +1,6 @@
 package org.matsim.mpm.routing;
 
+import java.util.function.ToDoubleFunction;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -10,6 +11,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.matsim.api.core.v01.Id;
 import org.matsim.api.core.v01.TransportMode;
+import org.matsim.api.core.v01.network.Link;
 import org.matsim.api.core.v01.network.Network;
 import org.matsim.api.core.v01.population.Person;
 import org.matsim.contrib.ev.fleet.ElectricVehicleSpecification;
@@ -118,6 +120,67 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
 
     private final String mode;
 
+    /**
+     * Begrenzt freespeed in der Netzkopie des Routers auf das schnellste E-Fahrzeug. Die Fahrzeiten ändern
+     * sich dadurch nicht, aber A* schätzt die Restkosten viel genauer als mit den Pkw-Limits (bis 130 km/h)
+     * und durchsucht nur einen Bruchteil des Netzes. Das QSim-Netz bleibt unverändert.
+     */
+    private void capFreespeedToFleet(Network routingNetwork) {
+        double fleetMaximum = electricFleetSpecification.getVehicleSpecifications().values().stream()
+                .mapToDouble(MpmEvNetworkRoutingModule::maxVehicleSpeed)
+                .max().orElse(Double.POSITIVE_INFINITY);
+        double cap = Math.max(fleetMaximum, MpmEvNetworkRoutingModule.DEFAULT_MAX_VEHICLE_SPEED);
+        for (Link link : routingNetwork.getLinks().values()) {
+            if (link.getFreespeed() > cap) {
+                link.setFreespeed(cap);
+            }
+        }
+    }
+
+    // speedFactor je Link, indiziert über Id.index(); einmal je Provider gelesen
+    private double[] speedFactors;
+
+    private synchronized double[] linkSpeedFactors(Network filteredNetwork) {
+        if (speedFactors == null) {
+            double[] factors = new double[Id.getNumberOfIds(Link.class)];
+            for (Link link : filteredNetwork.getLinks().values()) {
+                factors[link.getId().index()] = LinkSpeedFactor.of(link);
+            }
+            speedFactors = factors;
+        }
+        return speedFactors;
+    }
+
+    /**
+     * Fahrzeit je Link. Der Router ruft sie millionenfach auf, deshalb werden der Zeitfaktor je Link
+     * und die Höchstgeschwindigkeit der zuletzt gerouteten Person zwischengespeichert.
+     */
+    private static final class VehicleSpeedTravelTime implements TravelTime {
+        private record PersonSpeed(Person person, double speed) {
+        }
+
+        private final ToDoubleFunction<Person> maxSpeed;
+        private final double[] speedFactors;
+        // unveränderliches Objekt: auch bei Zugriff aus mehreren Threads immer ein konsistentes Paar
+        private PersonSpeed last;
+
+        private VehicleSpeedTravelTime(ToDoubleFunction<Person> maxSpeed, double[] speedFactors) {
+            this.maxSpeed = maxSpeed;
+            this.speedFactors = speedFactors;
+        }
+
+        @Override
+        public double getLinkTravelTime(Link link, double time, Person person, Vehicle vehicle) {
+            PersonSpeed current = last;
+            if (current == null || current.person() != person) {
+                current = new PersonSpeed(person, maxSpeed.applyAsDouble(person));
+                last = current;
+            }
+            return link.getLength() / (Math.min(current.speed(), link.getFreespeed(time))
+                    * speedFactors[link.getId().index()]);
+        }
+    }
+
     /** maximumVelocity des E-Fahrzeugs der Person; ohne E-Fahrzeug der bisherige Festwert. */
     private double maxVehicleSpeed(Person person) {
         if (person != null) {
@@ -148,15 +211,14 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
                 modes.add(mode);
                 filteredNetwork = NetworkUtils.createNetwork(config);
                 filter.filter(filteredNetwork, modes);
+                capFreespeedToFleet(filteredNetwork);
                 this.singleModeNetworksCache.getSingleModeNetworksCache().put(mode, filteredNetwork);
             }
         }
 
         // Use free-flow travel time capped at the vehicle's own maximumVelocity for deterministic routing.
         // This keeps planned leg travel times consistent with the QSim speed limit.
-        TravelTime travelTime = (link, time, person, vehicle) ->
-                link.getLength() / (Math.min(maxVehicleSpeed(person), link.getFreespeed(time))
-                        * LinkSpeedFactor.of(link));
+        TravelTime travelTime = new VehicleSpeedTravelTime(this::maxVehicleSpeed, linkSpeedFactors(filteredNetwork));
 
         TravelDisutilityFactory travelDisutilityFactory = this.travelDisutilityFactories.get(routingMode);
         if (travelDisutilityFactory == null) {
