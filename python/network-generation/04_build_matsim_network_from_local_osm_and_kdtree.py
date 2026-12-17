@@ -33,7 +33,7 @@ Refactored and documented in English.
 """
 
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 import gzip
 import xml.etree.ElementTree as ET
 import xml.dom.minidom as md
@@ -627,12 +627,130 @@ def _structure_decks(slices, all_lon, all_lat, zall, junctions,
     return forced, jz, stats
 
 
+# --- Kreuzungshoehen ----------------------------------------------------------
+JUNCTION_BLEND_M = 100.0       # Laenge, ueber die ein Korridorprofil an die
+                               # Kreuzungshoehe herangefuehrt wird
+JUNCTION_SIGMA_M = 0.5         # Unsicherheit der geschaetzten Kreuzungshoehe
+JUNCTION_GRADE_SIGMA = 0.05    # typische Steigung; koppelt dicht benachbarte
+                               # Kreuzungen (3 m Abstand -> 0,15 m), ab einigen
+                               # 10 m praktisch wirkungslos
+
+
+def _deck_junction_heights(arms, z_known, z_raw, unknown):
+    """Hoehen von Kreuzungen AUF Bruecken/in Tunneln: linear entlang der Bauwerke
+    zwischen den naechsten Stellen mit bekannter Fahrbahnhoehe interpoliert.
+
+    arms     Liste (Kreuzung, Bauwerkslaenge bis zum Gegenpunkt, Gegenpunkt); der
+             Gegenpunkt ist eine andere Kreuzung (Knoten-ID) oder direkt eine Hoehe
+             (float: Widerlager/Portal innerhalb des Korridors)
+    z_known  Hoehen der uebrigen Kreuzungen
+    unknown  gesuchte Kreuzungen
+    Jeder Arm zieht mit 1/Laenge (bei zwei Armen exakt die Gerade dazwischen; bei
+    Verzweigungen der stetige Ausgleich). Ohne jede Verbindung zu einer bekannten
+    Hoehe bleibt die DTM-Hoehe (verschwindend kleines Gewicht)."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+    nodes = [n for n in sorted(unknown) if np.isfinite(z_raw[n])]
+    pos = {n: i for i, n in enumerate(nodes)}
+    n = len(nodes)
+    if n == 0:
+        return {}
+    eps = 1e-8
+    diag = np.full(n, eps)
+    rhs = eps * np.array([z_raw[k] for k in nodes])
+    rows, cols, vals = [], [], []
+    for a, length, other in arms:
+        if a not in pos or other == a:
+            continue
+        w = 1.0 / max(length, 1.0)
+        i = pos[a]
+        if isinstance(other, str):
+            if other in pos:
+                diag[i] += w
+                rows.append(i); cols.append(pos[other]); vals.append(-w)
+                continue
+            other = z_known.get(other, float("nan"))
+        if np.isfinite(other):
+            diag[i] += w
+            rhs[i] += w * other
+    A = coo_matrix((np.concatenate([diag, vals]),
+                    (np.concatenate([np.arange(n), rows]).astype(int),
+                     np.concatenate([np.arange(n), cols]).astype(int))), shape=(n, n)).tocsc()
+    sol = np.atleast_1d(spsolve(A, rhs))
+    return {k: float(v) for k, v in zip(nodes, sol)}
+
+
+def _junction_heights(ends, z_raw, fixed):
+    """Hoehen der Kreuzungen aus den Profilen ALLER einmuendenden Korridore.
+
+    ends   Liste (node_a, node_b, L, za, zb, st_a, st_b, has_st): Korridorenden,
+           geglaettete Profilhoehe dort, Bauwerk bis an das Ende a/b, Bauwerk im
+           Korridor
+    z_raw  dict Kreuzung -> rohe DTM-Hoehe
+    fixed  dict Kreuzung -> vorgegebene Hoehe (Deckenlinie aus _structure_decks)
+
+    Eine Kreuzung liegt AUF einem Bauwerk, wenn mindestens zwei einmuendende
+    Korridore dort Bruecke/Tunnel sind; sie behaelt hier ihre DTM-Hoehe und wird
+    danach von _deck_junction_heights interpoliert (die Nachbarprofile tragen dort
+    keine Information ueber die Fahrbahn). Beginnt nur ein Bauwerk an der Kreuzung
+    (Widerlager/Portal), zaehlen die uebrigen Arme.
+    Sonst: laengengewichtetes Mittel der Profile, danach Ausgleich zwischen dicht
+    benachbarten Kreuzungen (kleinste Quadrate).
+    Rueckgabe: (dict Kreuzung -> Hoehe, Menge der Kreuzungen auf Bauwerken)."""
+    from collections import defaultdict
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+
+    arms = defaultdict(list)
+    n_st = defaultdict(int)
+    for a, b, L, za, zb, st_a, st_b, _ in ends:
+        for n, zn, st in ((a, za, st_a), (b, zb, st_b)):
+            if n not in z_raw:
+                continue
+            if st:
+                n_st[n] += 1
+            elif np.isfinite(zn):
+                arms[n].append((min(L, JUNCTION_BLEND_M), zn))
+    on_struct = {n for n in z_raw if n_st[n] >= 2}
+    out = dict(z_raw)
+    out.update(fixed)
+    free = [n for n in z_raw if n not in on_struct and n not in fixed and arms[n]
+            and np.isfinite(z_raw[n])]
+    if not free:
+        return out, on_struct
+    pos = {n: i for i, n in enumerate(free)}
+    est = np.array([np.average([z for _, z in arms[n]], weights=[w for w, _ in arms[n]])
+                    for n in free])
+    w0 = 1.0 / JUNCTION_SIGMA_M ** 2
+    diag = np.full(len(free), w0)
+    rows, cols, vals = [], [], []
+    for a, b, L, _, _, _, _, has_st in ends:
+        if has_st or a == b or a not in pos or b not in pos:
+            continue
+        i, j = pos[a], pos[b]
+        w = 1.0 / (JUNCTION_GRADE_SIGMA * max(L, 1.0)) ** 2
+        diag[i] += w
+        diag[j] += w
+        rows += [i, j]
+        cols += [j, i]
+        vals += [-w, -w]
+    n = len(free)
+    A = coo_matrix((np.concatenate([diag, vals]),
+                    (np.concatenate([np.arange(n), rows]).astype(int),
+                     np.concatenate([np.arange(n), cols]).astype(int))), shape=(n, n)).tocsc()
+    sol = spsolve(A, w0 * est)
+    out.update({n_: float(v) for n_, v in zip(free, sol)})
+    return out, on_struct
+
+
 def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
                                    target_epsg=4839, sample_step_m=5.0,
                                    smooth_rms_m=1.0, debug=False,
                                    collect_dense=False,
                                    global_structures=False,
-                                   struct_debug=None):
+                                   struct_debug=None,
+                                   blend_junctions=True,
+                                   deck_junctions=True):
     """Aufloesungsunabhaengige, sanfte Hoehenzuweisung ueber ein Master-Profil.
 
     Statt das DTM nur an den (Post-Split-)Knoten zu sampeln, wird pro Korridor
@@ -644,7 +762,13 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
     Bogenlaengen-Punkt gelesen. Damit sind die Hoehen ueber alle Linklaengen
     konsistent (kein Auflösungs-Confound), Bare-Earth-Artefakte (Damm/Bruecke)
     werden ueber viele dichte Punkte geglaettet, ohne echtes Terrain zu loeschen.
-    Kreuzungsknoten (Grad != 2) werden direkt (ungeglaettet) gesampelt.
+    Kreuzungsknoten (Grad != 2) bekommen mit blend_junctions=True das Mittel der
+    geglaetteten Profile aller einmuendenden Strassen (_junction_heights), und die
+    Profile laufen exakt auf diese Hoehe zu. Kreuzungen AUF Bruecken/in Tunneln
+    werden mit deck_junctions=True entlang der Bauwerke zwischen den Widerlagern
+    interpoliert (_deck_junction_heights), sonst direkt gesampelt (Talboden/Berg).
+    blend_junctions=False: alle Kreuzungen direkt (ungeglaettet) gesampelt, mit
+    Spruengen zum Nachbarknoten (altes Verhalten, schliesst deck_junctions aus).
     smooth_rms_m <= 0 -> keine Glaettung (nur dichtes Profil, ~Punktwert am Knoten).
 
     Es faellt genau EIN DTM-Zugriff an (alle Punkte gebuendelt). Ersetzt Skript 05
@@ -684,11 +808,22 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
     egeom = {}                   # edge_key -> (LineString, u, v)
     estruct = {}                 # edge_key -> bool (Bruecke/Tunnel, Ganz-Kanten-Tag)
     eivals = {}                  # edge_key -> Anteils-Intervalle aus Detail-Segmenten
+    seen_dir, n_twin = set(), 0
     for k, row in gdf_edges.iterrows():
         u, v = str(row['u']), str(row['v'])
         g = row.geometry
         if g is None or u == v:
             continue
+        # Strassen mit Gegenverkehr stehen als u->v UND v->u in gdf_edges. Beide
+        # Richtungen sind EINE Fahrbahn: ohne Zusammenfassung haette jeder
+        # Durchgangsknoten Grad 4, gaelte als Kreuzung und bekaeme die rohe
+        # DTM-Hoehe (ohne Glaettung und Bauwerkskorrektur). Getrennte Fahrbahnen
+        # haben andere Geometrie und bleiben getrennt.
+        c5 = tuple((round(x, 5), round(y, 5)) for x, y in g.coords)
+        if (v, u, c5[::-1]) in seen_dir:
+            n_twin += 1
+            continue
+        seen_dir.add((u, v, c5))
         egeom[k] = (g, u, v)
         estruct[k] = _is_structure(row)
         eivals[k] = _edge_struct_ivals(row)
@@ -697,6 +832,8 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
 
     deg = {n: len(lst) for n, lst in adj.items()}
     junctions = {n for n, d in deg.items() if d != 2}
+    print(f"  Hoehen: {n_twin} Gegenrichtungen zusammengefasst, "
+          f"{len(junctions)} Kreuzungen/Enden, {len(deg) - len(junctions)} Durchgangsknoten")
     tf = Transformer.from_crs("EPSG:4326", f"EPSG:{target_epsg}", always_xy=True)
 
     # --- Korridore (Kanten in Pfadreihenfolge) aufbauen ---
@@ -721,7 +858,11 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
                 break
         return path_nodes, path_edges
 
-    for j in junctions:
+    # sorted(): `junctions` ist ein Set von Knoten-IDs (Strings); seine Reihenfolge
+    # aendert sich von Prozess zu Prozess (Hash-Randomisierung). Sie bestimmt die
+    # Laufrichtung der Korridore und damit den Spline-Fit -> ohne feste Reihenfolge
+    # sind die Hoehen zweier Laeufe nicht identisch (gemessen bis 2 m).
+    for j in sorted(junctions):
         for (ek, o) in adj[j]:
             if ek not in visited:
                 corridors.append(walk(j, ek, o))
@@ -787,7 +928,7 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
         except Exception:
             direct_nodes.extend(path_nodes)
 
-    for n in junctions:                # Kreuzungen immer direkt (konsistent ueber Korridore)
+    for n in sorted(junctions):        # Kreuzungen immer direkt (konsistent ueber Korridore)
         direct_nodes.append(n)
     for n in adj:                      # nicht abgedeckte Knoten
         if n not in covered and n not in junctions:
@@ -825,10 +966,32 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
             z[n] = float(jz[n])          # Kreuzung IM Bauwerk -> Deckenhoehe
         if debug:
             dbg[n] = (float("nan"), float("nan"), False)
-        if collect_dense:
-            lo, la = node_lonlat[n]
-            dense_rows.append((float(lo), float(la), float(z[n])))
 
+    # Bauwerke, die bis an ein Korridorende reichen: Kreuzungen auf Bauwerken
+    # und die Laenge des Bauwerks vom Korridorende bis Widerlager/Portal
+    use_decks = blend_junctions and deck_junctions and forced is None
+    reach = {}           # ci -> (Index erster/letzter Punkt ausserhalb | None)
+    on_deck = set()
+    if use_decks:
+        n_touch = defaultdict(int)
+        for ci, (path_nodes, _, _, n_samp, ss, spans) in enumerate(slices):
+            if not spans:
+                continue
+            m = np.zeros(n_samp, bool)
+            for (a, b) in spans:
+                m[(ss >= a) & (ss <= b)] = True
+            if not (m[0] or m[-1]):
+                continue
+            free = np.flatnonzero(~m)
+            reach[ci] = (bool(m[0]), bool(m[-1]),
+                         (int(free[0]), int(free[-1])) if free.size else None)
+            for n, touch in ((path_nodes[0], m[0]), (path_nodes[-1], m[-1])):
+                if touch and n in junctions and deg[n] != 1:
+                    n_touch[n] += 1
+        on_deck = {n for n, c in n_touch.items() if c >= 2}
+
+    # 1. Durchgang: geglaettetes Profil je Korridor
+    profiles = {}        # ci -> zfun
     for ci, (path_nodes, node_s, start, n_samp, ss, struct_spans) in enumerate(slices):
         zdense = zall[start:start + n_samp].astype(float).copy()
         st_mask = None
@@ -854,6 +1017,17 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
                         j += 1
                     z_a = zdense[i - 1] if (i > 0 and np.isfinite(zdense[i - 1])) else zdense[i]
                     z_b = zdense[j] if (j < N and np.isfinite(zdense[j])) else zdense[j - 1]
+                    # Netz endet AUF dem Bauwerk (Grenzknoten auf einer Bruecke, s.
+                    # cut_graph_at_border): am Ende gibt es keine Fahrbahnhoehe, das
+                    # DTM zeigt Talboden/Wasser. Hoehe des Widerlagers halten.
+                    # Ebenso an Kreuzungen auf dem Bauwerk (Deckenlinie folgt im
+                    # 2. Durchgang, hier nur: Talboden nicht in den Spline).
+                    open_a = i == 0 and (deg.get(path_nodes[0]) == 1 or path_nodes[0] in on_deck)
+                    open_b = j == N and (deg.get(path_nodes[-1]) == 1 or path_nodes[-1] in on_deck)
+                    if open_b and not open_a:
+                        z_b = z_a
+                    elif open_a and not open_b:
+                        z_a = z_b
                     if np.isfinite(z_a) and np.isfinite(z_b):
                         zdense[i:j] = np.linspace(z_a, z_b, j - i)
                     i = j
@@ -885,6 +1059,15 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
                 zfun = lambda q, a=s_fit, b=z_fit: float(np.interp(q, a, b))
         else:
             zfun = lambda q, a=s_fit, b=z_fit: float(np.interp(q, a, b))
+        # KEINE Extrapolation ueber die DTM-Abdeckung hinaus: Der Spline ist nur auf
+        # [s_lo, s_hi] (erster/letzter Punkt mit DTM-Hoehe) gestuetzt. Jenseits davon
+        # (Korridor laeuft ueber den DTM-Rand, z. B. A 17 hinter der Grenze) lieferte
+        # die kubische Extrapolation Hoehen bis +-200 km. Dort gibt es keine Hoehe:
+        # NaN -> Knoten ohne z (Energiemodell rechnet dann eben, Grade 0).
+        _s_lo, _s_hi = float(s_fit[0]), float(s_fit[-1])
+        _tol = 2.0 * max(1.0, float(sample_step_m))
+        zfun = (lambda q, _f=zfun, _a=_s_lo, _b=_s_hi, _t=_tol:
+                _f(min(max(q, _a), _b)) if (_a - _t) <= q <= (_b + _t) else float("nan"))
         if st_mask is not None and st_mask.any():
             # ausserhalb der Bauwerke der geglaettete Spline, im Bauwerk exakt
             # die Deckenlinie (auch fuer collect_dense und alle Knoten)
@@ -892,7 +1075,92 @@ def assign_heights_along_corridors(gdf_edges, node_lonlat, dtm_path,
             put = st_mask & np.isfinite(zdense)
             z_grid[put] = zdense[put]
             zfun = lambda q, _a=ss, _b=z_grid: float(np.interp(q, _a, _b))
+        profiles[ci] = zfun
+
+    # --- Kreuzungshoehen aus allen einmuendenden Profilen ---
+    if blend_junctions:
+        ends = []
+        for ci, zfun in profiles.items():
+            path_nodes, _, _, _, ss, spans = slices[ci]
+            Lc = float(ss[-1])
+            tol = max(1.0, float(sample_step_m)) if not use_decks else 1e-6
+            ends.append((path_nodes[0], path_nodes[-1], Lc, zfun(0.0), zfun(Lc),
+                         any(a <= tol for a, _ in spans) and deg[path_nodes[0]] != 1,
+                         any(b >= Lc - tol for _, b in spans) and deg[path_nodes[-1]] != 1,
+                         bool(spans)))
+        z_raw = {n: z[n] for n in direct_nodes if n in junctions}
+        fixed = {n: v for n, v in z_raw.items() if n in jz and np.isfinite(jz[n])}
+        zj, on_struct = _junction_heights(ends, z_raw, fixed)
+        if use_decks:
+            arms = []
+            for ci, (ta, tb, free) in reach.items():
+                if ci not in profiles:
+                    continue
+                path_nodes, ss = slices[ci][0], slices[ci][4]
+                a, b, Lc = path_nodes[0], path_nodes[-1], float(ss[-1])
+                if free is None:         # Bauwerk ueber den ganzen Korridor
+                    if deg[b] != 1 and b in junctions:
+                        arms.append((a, Lc, b))
+                    if deg[a] != 1 and a in junctions:
+                        arms.append((b, Lc, a))
+                else:
+                    if ta:
+                        s0 = float(ss[free[0]])
+                        arms.append((a, s0, profiles[ci](s0)))
+                    if tb:
+                        s1 = float(ss[free[1]])
+                        arms.append((b, Lc - s1, profiles[ci](s1)))
+            zj.update(_deck_junction_heights(arms, zj, z_raw, on_struct))
+            # Netzende auf einem Bauwerk, das an einer Kreuzung auf dem Bauwerk haengt
+            for ci, (_, _, free) in reach.items():
+                a, b = slices[ci][0][0], slices[ci][0][-1]
+                if free is None and a in zj and b in zj:
+                    if deg[b] == 1 and deg[a] != 1:
+                        zj[b] = zj[a]
+                    elif deg[a] == 1 and deg[b] != 1:
+                        zj[a] = zj[b]
+        dj = np.array([abs(zj[n] - z_raw[n]) for n in z_raw if np.isfinite(z_raw[n])])
+        if dj.size:
+            print(f"  Kreuzungshoehen: {len(z_raw)} Kreuzungen, {len(on_struct)} auf Bauwerken "
+                  f"({'interpoliert' if use_decks else 'unveraendert'}); Aenderung Mittel {dj.mean():.2f} m, "
+                  f"p99 {np.percentile(dj, 99):.2f} m, max {dj.max():.2f} m")
+        z.update(zj)
+
+    if collect_dense:
+        for n in direct_nodes:
+            lo, la = node_lonlat[n]
+            dense_rows.append((float(lo), float(la), float(z[n])))
+
+    # 2. Durchgang: Profile an die Kreuzungshoehen anschliessen und auswerten
+    for ci, zfun in profiles.items():
+        path_nodes, node_s, start, n_samp, ss, struct_spans = slices[ci]
+        interior = [n for n in path_nodes if n not in junctions]
         st = bool(struct_spans); Lc = float(ss[-1])
+        if blend_junctions:
+            # Das Profil endet exakt auf der Kreuzungshoehe; der Versatz klingt
+            # ueber JUNCTION_BLEND_M linear ab (kein Sprung am letzten Link).
+            d0, d1 = (z[n] - zfun(q) if n in junctions else 0.0
+                      for n, q in ((path_nodes[0], 0.0), (path_nodes[-1], Lc)))
+            d0, d1 = (d if np.isfinite(d) else 0.0 for d in (d0, d1))
+            B = min(Lc, JUNCTION_BLEND_M)
+            zfun = (lambda q, _f=zfun, _d0=d0, _d1=d1, _B=B, _L=Lc:
+                    _f(q) + _d0 * max(0.0, 1.0 - q / _B)
+                    + _d1 * max(0.0, 1.0 - (_L - q) / _B))
+            if ci in reach:
+                # Bauwerk am Korridorende: Gerade von der Kreuzungshoehe bis zum
+                # Widerlager/Portal bzw. bis zur Kreuzung am anderen Ende
+                ta, tb, free = reach[ci]
+                za, zb = z.get(path_nodes[0], float("nan")), z.get(path_nodes[-1], float("nan"))
+                xp, fp = [0.0, Lc], [za, zb]
+                s_lo, s_hi = 0.0, Lc
+                if free is not None:
+                    s_lo = float(ss[free[0]]) if ta else 0.0
+                    s_hi = float(ss[free[1]]) if tb else Lc
+                    xp, fp = [0.0, s_lo, s_hi, Lc], [za, zfun(s_lo), zfun(s_hi), zb]
+                if np.all(np.isfinite(fp)):
+                    zfun = (lambda q, _f=zfun, _x=xp, _y=fp, _lo=s_lo, _hi=s_hi, _full=free is None:
+                            float(np.interp(q, _x, _y)) if (_full or q < _lo or q > _hi)
+                            else _f(q))
         for n in interior:
             z[n] = zfun(node_s[n])
             if debug:
@@ -1033,9 +1301,27 @@ def build_osmid_index_for_detailed(gdf_edges_detailed: gpd.GeoDataFrame,
     """
     idx_any = defaultdict(list)              # osmid -> [row_idx]
     idx_rev = defaultdict(list)              # (osmid, rev_bool) -> [row_idx]
+    idx_pair = defaultdict(list)             # ((x0,y0),(x1,y1)) -> [(row_idx, osmid, rev_bool)]
+    node_xy = {}                             # (x,y) -> Knoten-ID (aus u/v der Detailsegmente)
     has_rev = reversed_col in gdf_edges_detailed.columns
 
     for i, row in gdf_edges_detailed.iterrows():
+        # Koordinatenpaar-Index (nur echte 2-Punkt-Segmente; s. get_pair_detailed_sequence)
+        try:
+            cs = list(row.geometry.coords)
+            if len(cs) == 2:
+                a, b = _xy5(cs[0]), _xy5(cs[1])
+                ids = _osmid_list(row.get('osmid', ''))
+                idx_pair[(a, b)].append(
+                    (i, ids[0] if ids else None,
+                     _maybe_bool(row.get(reversed_col)) if has_rev else None))
+                for xy, nid in ((a, row.get('u')), (b, row.get('v'))):
+                    try:
+                        node_xy.setdefault(xy, int(nid))
+                    except (TypeError, ValueError):
+                        pass
+        except Exception:
+            pass
         # collect OSMIDs for this detailed edge row
         for osmid in str(row.get('osmid', '')).strip('[]').replace(' ', '').split(','):
             if not osmid:
@@ -1052,7 +1338,148 @@ def build_osmid_index_for_detailed(gdf_edges_detailed: gpd.GeoDataFrame,
                 if rev is not None:
                     idx_rev[(osm, rev)].append(i)
 
-    return {"any": idx_any, "rev": idx_rev, "has_rev": has_rev}
+    return {"any": idx_any, "rev": idx_rev, "has_rev": has_rev,
+            "pair": idx_pair, "node_xy": node_xy}
+
+
+def _xy5(pt):
+    """Koordinate auf 5 Nachkommastellen (Rundung wie in Skript 01)."""
+    return (round(float(pt[0]), 5), round(float(pt[1]), 5))
+
+
+# Statistik der Kettenbildung (wird am Ende von short_edges ausgegeben)
+_SEQ_STATS = defaultdict(int)
+# Luecken (Paare ohne Detailsegment) werden nur aufgefuellt, wenn sie zusammen
+# hoechstens diesen Anteil der Kantenlaenge ausmachen; sonst gilt die Kante als
+# nicht per Paarabgleich aufloesbar.
+PAIR_MAX_GAP_SHARE = 0.10
+
+
+def get_pair_detailed_sequence(edge, gdf_edges_detailed, osmid_index):
+    """Detail-Sequenz einer simplified-Kante per KOORDINATENPAAR-Abgleich.
+
+    Die Geometrie einer simplified-Kante (osmnx) ist die Kette der Detailknoten
+    von u nach v; jedes Paar aufeinanderfolgender Koordinaten entspricht genau
+    einem gerichteten Detailsegment. Der Abgleich braucht daher weder OSMID noch
+    'reversed' (beide in OSM/osmnx nicht verlaesslich) und ist immun gegen
+    Duplikate in der sortierten Detaildatei. OSMID/'reversed' dienen nur noch als
+    Tie-Break bei mehreren Segmenten auf demselben Paar (ueberlappende Ways).
+
+    Sonderfaelle:
+      - Nur die Gegenrichtung vorhanden (bidirektionale Strasse): Segment wird
+        gespiegelt (u/v getauscht, Geometrie gedreht). Laenge und Bauwerks-Tags
+        sind richtungsunabhaengig.
+      - Paar fehlt ganz (Skript 01 hat das Segment verloren): synthetisches
+        Segment aus dem Koordinatenpaar, Attribute vom Nachbarsegment; nur bis
+        PAIR_MAX_GAP_SHARE der Kantenlaenge.
+      - Knoten-IDs: Enden = u/v der Kante (die koordinatenbasierten IDs der
+        Detaildatei koennen bei Knoten < 1 m Abstand kollidieren).
+    Rueckgabe: GeoDataFrame (u -> v, lueckenlos) oder None (nicht aufloesbar)."""
+    pair_idx = osmid_index.get("pair")
+    if not pair_idx:
+        return None
+    try:
+        coords = [_xy5(c) for c in edge.geometry.coords]
+        u0, v0 = int(edge["u"]), int(edge["v"])
+    except Exception:
+        return None
+    n = len(coords) - 1
+    if n < 1:
+        return None
+    eos = set(_osmid_list(edge.get("osmid", "")))
+    er = _maybe_bool(edge.get("reversed")) if ("reversed" in edge) else None
+    node_xy = osmid_index.get("node_xy", {})
+
+    picks = []                     # je Paar: (row_idx, flip) oder None
+    for a, b in zip(coords[:-1], coords[1:]):
+        flip = False
+        cand = pair_idx.get((a, b))
+        if not cand:
+            cand = pair_idx.get((b, a))
+            flip = True
+        if not cand:
+            picks.append(None)
+            continue
+        best = min(cand, key=lambda c: ((c[1] not in eos) if eos else False,
+                                        (c[2] != er) if er is not None else False))
+        picks.append((best[0], flip))
+
+    found = [p for p in picks if p is not None]
+    if not found:
+        return None
+    n_gap = n - len(found)
+    if n_gap:
+        seg_m = _geo_seg_lengths_m(coords)
+        tot = float(seg_m.sum())
+        gap = float(sum(seg_m[j] for j, p in enumerate(picks) if p is None))
+        if tot <= 0 or gap > PAIR_MAX_GAP_SHARE * tot:
+            return None
+
+    src = gdf_edges_detailed.loc[[p[0] for p in found]]
+    src_rows = [r for _, r in src.iterrows()]
+    by_pos, k = {}, 0
+    for j, p in enumerate(picks):
+        if p is not None:
+            by_pos[j] = src_rows[k]; k += 1
+
+    # Knoten-ID je Koordinatenindex
+    nid = [None] * (n + 1)
+    nid[0], nid[n] = u0, v0
+    try:
+        for j in range(1, n):
+            if picks[j] is not None:          # Segment j beginnt an Knoten j
+                r, fl = by_pos[j], picks[j][1]
+                nid[j] = int(r["v"] if fl else r["u"])
+            elif picks[j - 1] is not None:    # Segment j-1 endet an Knoten j
+                r, fl = by_pos[j - 1], picks[j - 1][1]
+                nid[j] = int(r["u"] if fl else r["v"])
+            else:
+                nid[j] = node_xy.get(coords[j])
+                if nid[j] is None:
+                    return None
+    except (TypeError, ValueError):
+        return None
+
+    rows, n_flip = [], 0
+    for j in range(n):
+        if picks[j] is not None:
+            row = by_pos[j].copy()
+            if picks[j][1]:
+                n_flip += 1
+                if "reversed" in row:
+                    rb = _maybe_bool(row["reversed"])
+                    if rb is not None:
+                        row["reversed"] = (not rb)
+        else:
+            # naechstliegendes vorhandenes Segment als Attribut-Vorlage
+            jj = min(by_pos.keys(), key=lambda q: (abs(q - j), q))
+            row = by_pos[jj].copy()
+            row["length"] = round(float(seg_m[j]), 1)
+        row["u"], row["v"] = nid[j], nid[j + 1]
+        row["geometry"] = LineString([coords[j], coords[j + 1]])
+        rows.append(row)
+
+    _SEQ_STATS["pair_ok"] += 1
+    if n_flip:
+        _SEQ_STATS["pair_flipped_edges"] += 1
+    if n_gap:
+        _SEQ_STATS["pair_gap_edges"] += 1
+        _SEQ_STATS["pair_gap_segments"] += n_gap
+    out = gpd.GeoDataFrame(rows, crs="EPSG:4326")
+    return out.set_crs("EPSG:4326", allow_override=True)
+
+
+def get_detailed_sequence(edge, gdf_edges_detailed, osmid_index):
+    """Detail-Sequenz einer Kante: zuerst Koordinatenpaar-Abgleich, nur wenn der
+    nicht aufloesbar ist die alte OSMID-/u-v-Verkettung als Rueckfall."""
+    try:
+        seq = get_pair_detailed_sequence(edge, gdf_edges_detailed, osmid_index)
+    except Exception:
+        seq = None
+    if seq is not None and not seq.empty:
+        return seq
+    _SEQ_STATS["walk_fallback"] += 1
+    return get_directed_detailed_sequence(edge, gdf_edges_detailed, osmid_index)
 
 def _empty_like(df, crs="EPSG:4326"):
     cols = list(df.columns) if isinstance(df, (pd.DataFrame, gpd.GeoDataFrame)) else []
@@ -1257,8 +1684,12 @@ def get_directed_detailed_sequence(edge, gdf_edges_detailed, osmid_index, DEBUG=
             return cur_node, last_osm, False
 
         # --- Main chaining loop ---
+        # cur != v0: Erreicht schon das Startsegment v0 (Kante aus EINEM Segment),
+        # darf nicht weiterverkettet werden. Sonst laeuft die Kette ueber v0 hinaus
+        # in die Folgekante und (ueber Duplikate) zurueck -> Stichfahrt in Geometrie
+        # und Laenge (z. B. 15,2 m -> 86,2 m), oder sie kehrt nie zurueck (Teilkette).
         guard = 0
-        while guard < (len(cand) + len(cand_alt) + 10):
+        while cur != v0 and guard < (len(cand) + len(cand_alt) + 10):
             guard += 1
 
             new_cur, last_osm_new, ok = try_current(cur, last_osm)
@@ -1465,6 +1896,15 @@ def split_once_at_half(edge, seq_det: gpd.GeoDataFrame):
 import sys
 
 
+def _seq_spans_edge(edge_row, seq_det):
+    """True, wenn die Detail-Sequenz die Kante exakt von u nach v ueberspannt."""
+    try:
+        return (int(seq_det.iloc[0]['u']) == int(edge_row['u'])
+                and int(seq_det.iloc[-1]['v']) == int(edge_row['v']))
+    except (TypeError, ValueError):
+        return False
+
+
 def _canonicalize_to_detailed(edge_row, seq_det):
     """Ersetzt Geometrie + Laenge einer (nicht gesplitteten) Kante durch ihre
     konkatenierte DETAILGEOMETRIE. Damit nutzen kept- und split-Kanten dieselbe
@@ -1609,6 +2049,7 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
         gdf_edges_detailed = gdf_edges_detailed.set_crs("EPSG:4326", allow_override=True)
 
     osmid_index = build_osmid_index_for_detailed(gdf_edges_detailed)
+    _SEQ_STATS.clear()
 
     is_long = pd.to_numeric(gdf_edges_simplified['length'], errors='coerce').fillna(0.0) > float(max_allowed_length)
     long_edges = gdf_edges_simplified[is_long]
@@ -1623,7 +2064,7 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
         canon = []
         for _, e in keep_edges.iterrows():
             try:
-                seq = get_directed_detailed_sequence(e, gdf_edges_detailed, osmid_index)
+                seq = get_detailed_sequence(e, gdf_edges_detailed, osmid_index)
                 r = _canonicalize_to_detailed(e, seq)
             except Exception:
                 r = None
@@ -1659,10 +2100,18 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
                       dynamic_ncols=True, leave=False, file=sys.stdout)
 
     n_fb_edges = n_fb_parts = n_fb_unsplittable = 0
+    n_partial_seq = 0
 
     # -------- Initial sequences --------
     for _, e in long_edges.iterrows():
-        seq = get_directed_detailed_sequence(e, gdf_edges_detailed, osmid_index)
+        seq = get_detailed_sequence(e, gdf_edges_detailed, osmid_index)
+        # Guard: get_directed_detailed_sequence kann TEILKETTEN liefern (z. B. wenn
+        # Duplikate in der sortierten Detaildatei die Kette rueckwaerts laufen lassen).
+        # Eine Teilkette wuerde die Kante hier durch einen Stummel ersetzen, der v nie
+        # erreicht (Fahrbahn fehlt im Netz). Daher wie "keine Sequenz" behandeln.
+        if not seq.empty and not _seq_spans_edge(e, seq):
+            n_partial_seq += 1
+            seq = seq.iloc[0:0]
         if seq.empty:
             # Keine Detail-Sequenz -> Fallback: an eigener Geometrie splitten
             # (sonst bleibt die Kante ungeteilt, s. _split_edge_by_own_geometry).
@@ -1768,6 +2217,13 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
     pbar_tasks.close()
     pbar_final.close()
 
+    print(f"Detail-Sequenzen: {_SEQ_STATS['pair_ok']} per Koordinatenpaar "
+          f"(davon {_SEQ_STATS['pair_flipped_edges']} mit gespiegelten Segmenten, "
+          f"{_SEQ_STATS['pair_gap_edges']} mit {_SEQ_STATS['pair_gap_segments']} "
+          f"aufgefuellten Luecken), {_SEQ_STATS['walk_fallback']} Rueckfall auf Verkettung")
+    if n_partial_seq:
+        print(f"Unvollstaendige Detail-Sequenz (erreicht v nicht): {n_partial_seq} lange "
+              f"Kante(n) -> Fallback statt Teilkette")
     if n_fb_edges or n_fb_unsplittable:
         print(f"Fallback-Splitting (eigene Geometrie): {n_fb_edges} Kante(n) -> "
               f"{n_fb_parts} Teile; ungeteilt geblieben: {n_fb_unsplittable}")
@@ -1777,6 +2233,346 @@ def short_edges(gdf_edges_simplified: gpd.GeoDataFrame,
         out = out.set_crs("EPSG:4326", allow_override=True)
 
     return out, split_nodes_xy
+
+def short_edges_fast(gdf_edges_simplified: gpd.GeoDataFrame,
+                     gdf_edges_detailed: gpd.GeoDataFrame,
+                     max_allowed_length: float):
+    """Schneller Ersatz fuer short_edges (gleiche Ausgabe, Minuten statt Stunden).
+
+    Rechnet die Kettenbildung per Koordinatenpaar (get_pair_detailed_sequence) und
+    das rekursive Halbieren (split_once_at_half/make_block) auf Arrays/Dicts statt
+    mit pandas-Zugriffen je Kante und einem GeoDataFrame je Teilstueck. Die Logik
+    ist bewusst 1:1 uebernommen (gleiche Schnittwahl, gleiche Attribute, gleiche
+    Reihenfolge). Kanten, die der Paarabgleich nicht aufloest, laufen unveraendert
+    durch die alte short_edges (inkl. Verkettungs-Rueckfall und Guards) und werden
+    am Ende angehaengt.
+    Returns (edges_out_gdf, split_nodes_xy_dict)."""
+    import shapely
+    if not gdf_edges_simplified.crs:
+        gdf_edges_simplified = gdf_edges_simplified.set_crs("EPSG:4326", allow_override=True)
+    if not gdf_edges_detailed.crs:
+        gdf_edges_detailed = gdf_edges_detailed.set_crs("EPSG:4326", allow_override=True)
+    maxlen = float(max_allowed_length)
+
+    # ---------- Detail-Tabelle als Arrays ----------
+    det = gdf_edges_detailed
+    nD = len(det)
+    dgeom = det.geometry.values
+    dcnt = shapely.get_num_coordinates(dgeom)
+    dco = np.round(shapely.get_coordinates(dgeom), 5)
+    doff = np.concatenate([[0], np.cumsum(dcnt)])
+    dU = pd.to_numeric(det['u'], errors='coerce').to_numpy(dtype=float)
+    dV = pd.to_numeric(det['v'], errors='coerce').to_numpy(dtype=float)
+    dLraw = det['length'].tolist()
+    dLnum = pd.to_numeric(det['length'], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+    d_osm_raw = det['osmid'].tolist() if 'osmid' in det.columns else [''] * nD
+    has_rev = 'reversed' in det.columns
+    d_rev = [_maybe_bool(x) for x in det['reversed'].tolist()] if has_rev else [None] * nD
+    d_hw = det['highway'].tolist() if 'highway' in det.columns else None
+    has_ms = 'maxspeed' in det.columns
+    d_ms_raw = det['maxspeed'].tolist() if has_ms else None
+    has_ow = 'oneway' in det.columns
+    d_ow = (det['oneway'].astype(str).str.lower().isin(['1', 'true', 'yes']).to_numpy()
+            if has_ow else None)
+    _yes = ("yes", "true", "1", "viaduct", "bridge", "tunnel")
+    d_struct = np.zeros(nD, dtype=bool)
+    for key in ("bridge", "tunnel"):          # wie _is_structure (Detailzeilen: skalare Tags)
+        if key in det.columns:
+            for i, val in enumerate(det[key].tolist()):
+                vals = val if isinstance(val, (list, tuple)) else [val]
+                for v in vals:
+                    if str(v).strip().lower() in _yes:
+                        d_struct[i] = True
+                        break
+
+    _osm_cache = {}
+    def osm_ids(pos):
+        r = _osm_cache.get(pos)
+        if r is None:
+            try:
+                r = _osmid_list(d_osm_raw[pos])
+            except Exception:
+                r = []
+            _osm_cache[pos] = r
+        return r
+
+    _ms_cache = {}
+    def ms_vals(pos):
+        r = _ms_cache.get(pos)
+        if r is None:
+            x = d_ms_raw[pos]
+            xs = x if isinstance(x, (list, tuple, np.ndarray)) else [x]
+            r = [_normalize_maxspeed(v) for v in xs]
+            _ms_cache[pos] = r
+        return r
+
+    # Koordinatenpaar-Index + Knoten-ID je Koordinate (wie build_osmid_index_for_detailed)
+    pair_idx = defaultdict(list)
+    node_xy = {}
+    dxy = [tuple(c) for c in dco.tolist()]
+    for i in range(nD):
+        if dcnt[i] != 2:
+            continue
+        a, b = dxy[doff[i]], dxy[doff[i] + 1]
+        pair_idx[(a, b)].append(i)
+        if a not in node_xy and dU[i] == dU[i]:
+            node_xy[a] = int(dU[i])
+        if b not in node_xy and dV[i] == dV[i]:
+            node_xy[b] = int(dV[i])
+
+    # ---------- simplified-Kanten ----------
+    sim = gdf_edges_simplified
+    sgeom = sim.geometry.values
+    scnt = shapely.get_num_coordinates(sgeom)
+    sco = np.round(shapely.get_coordinates(sgeom), 5)
+    soff = np.concatenate([[0], np.cumsum(scnt)])
+    sxy = [tuple(c) for c in sco.tolist()]
+    cols = list(sim.columns)
+    records = sim.to_dict('records')
+    sL = pd.to_numeric(sim['length'], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+
+    stats = defaultdict(int)
+    split_nodes_xy = {}
+    seen_parts = set()
+    keep_rows, split_rows, leftover = [], [], []
+    n_fb_edges = n_fb_parts = n_fb_unsplittable = 0
+
+    def resolve(k, rec):
+        """Paarabgleich wie get_pair_detailed_sequence -> Kette als Listen oder None."""
+        coords = sxy[soff[k]:soff[k + 1]]
+        n = len(coords) - 1
+        if n < 1:
+            return None
+        try:
+            u0, v0 = int(rec["u"]), int(rec["v"])
+            eos = set(_osmid_list(rec.get("osmid", "")))
+        except Exception:
+            return None
+        er = _maybe_bool(rec.get("reversed")) if ("reversed" in rec) else None
+        pos = [-1] * n
+        flip = [False] * n
+        for j in range(n):
+            a, b = coords[j], coords[j + 1]
+            fl = False
+            cand = pair_idx.get((a, b))
+            if not cand:
+                cand = pair_idx.get((b, a))
+                fl = True
+            if not cand:
+                continue
+            if len(cand) == 1:
+                best = cand[0]
+            else:
+                def _key(c):
+                    ids = osm_ids(c)
+                    o1 = ids[0] if ids else None
+                    return ((o1 not in eos) if eos else False,
+                            (d_rev[c] != er) if er is not None else False)
+                best = min(cand, key=_key)
+            pos[j] = best
+            flip[j] = fl
+        found = [j for j in range(n) if pos[j] >= 0]
+        if not found:
+            return None
+        n_gap = n - len(found)
+        seg_m = None
+        if n_gap:
+            seg_m = _geo_seg_lengths_m(coords)
+            tot = float(seg_m.sum())
+            gap = float(sum(seg_m[j] for j in range(n) if pos[j] < 0))
+            if tot <= 0 or gap > PAIR_MAX_GAP_SHARE * tot:
+                return None
+        nid = [None] * (n + 1)
+        nid[0], nid[n] = u0, v0
+        for j in range(1, n):
+            if pos[j] >= 0:
+                x = dV[pos[j]] if flip[j] else dU[pos[j]]
+            elif pos[j - 1] >= 0:
+                x = dU[pos[j - 1]] if flip[j - 1] else dV[pos[j - 1]]
+            else:
+                x = node_xy.get(coords[j])
+                if x is None:
+                    return None
+            if x != x:
+                return None
+            nid[j] = int(x)
+        apos, lraw = [], []
+        for j in range(n):
+            if pos[j] >= 0:
+                apos.append(pos[j]); lraw.append(dLraw[pos[j]])
+            else:
+                jj = min(found, key=lambda q: (abs(q - j), q))
+                apos.append(pos[jj]); lraw.append(round(float(seg_m[j]), 1))
+        lens = pd.to_numeric(pd.Series(lraw), errors='coerce').fillna(0.0).to_numpy(dtype=float) \
+            if n_gap else dLnum[np.asarray(apos, dtype=np.int64)]
+        stats["pair_ok"] += 1
+        if any(flip):
+            stats["pair_flipped_edges"] += 1
+        if n_gap:
+            stats["pair_gap_edges"] += 1
+            stats["pair_gap_segments"] += n_gap
+        return coords, nid, apos, np.ascontiguousarray(lens, dtype=float)
+
+    def struct_fractions(apos, lens, a, b):
+        """wie _struct_fractions fuer den Block [a, b)."""
+        bl = lens[a:b]
+        total = float(bl.sum())
+        if not np.isfinite(total) or total <= 0:
+            return None
+        cum = np.concatenate([[0.0], np.cumsum(bl)]) / total
+        ivals = []
+        for i in range(b - a):
+            if d_struct[apos[a + i]]:
+                if ivals and abs(ivals[-1][1] - cum[i]) < 1e-12:
+                    ivals[-1] = (ivals[-1][0], float(cum[i + 1]))
+                else:
+                    ivals.append((float(cum[i]), float(cum[i + 1])))
+        return ivals
+
+    def make_block(parent, chain, a, b):
+        """wie make_block in split_once_at_half fuer den Block [a, b)."""
+        coords, nid, apos, lens = chain
+        row = dict(parent)
+        row['u'] = str(int(nid[a]))
+        row['v'] = str(int(nid[b]))
+        row['geometry'] = LineString(coords[a:b + 1])
+        L_sum = lens[a:b].sum()
+        if not np.isfinite(L_sum) or L_sum <= 0:
+            try:
+                L_sum = float(gpd.GeoSeries([row['geometry']], crs="EPSG:4326").to_crs(3857).length.iloc[0])
+            except Exception:
+                L_sum = 1.0
+        row['length'] = float(max(1.0, L_sum))
+        if d_hw is not None:
+            row['highway'] = d_hw[apos[a]]
+        else:
+            row['highway'] = parent.get('highway', 'unknown')
+        if has_ms:
+            try:
+                vals = []
+                for q in range(a, b):
+                    vals.extend(ms_vals(apos[q]))
+                vals = [v for v in vals if v is not None and math.isfinite(v)]
+                row['maxspeed'] = float(max(vals)) if vals else np.nan
+            except Exception:
+                row['maxspeed'] = parent.get('maxspeed', 50.0)
+        else:
+            row['maxspeed'] = parent.get('maxspeed', 50.0)
+        row['oneway'] = bool(d_ow[np.asarray(apos[a:b], dtype=np.int64)].any()) if has_ow else False
+        orig_ids = set(_osmid_list(parent.get('osmid', '')))
+        ids, seen = [], set()
+        for q in range(a, b):
+            for osm in osm_ids(apos[q]):
+                if osm not in seen:
+                    seen.add(osm); ids.append(osm)
+        row['osmid'] = "[" + ",".join(str(x) for x in ids if (not orig_ids) or (x in orig_ids)) + "]"
+        row['_struct_ivals'] = struct_fractions(apos, lens, a, b)
+        row['origin'] = 'split'
+        return row
+
+    def own_geometry_fallback(row):
+        """Kante/Teil ohne teilbare Detail-Sequenz: wie im Original-Hauptloop."""
+        nonlocal n_fb_edges, n_fb_parts, n_fb_unsplittable
+        parts = _split_edge_by_own_geometry(pd.Series(row), maxlen, split_nodes_xy)
+        if parts is not None:
+            n_fb_edges += 1; n_fb_parts += len(parts)
+            for pdf in parts:
+                split_rows.append(pdf.iloc[0].to_dict())
+        else:
+            n_fb_unsplittable += 1
+            r = dict(row); r['origin'] = 'keep'
+            split_rows.append(r)
+
+    # ---------- 1) kurze Kanten kanonisieren, lange einreihen ----------
+    queue = deque()
+    for k, rec in enumerate(tqdm(records, desc="Detail-Sequenzen", unit="edge",
+                                 mininterval=1.0, file=sys.stdout)):
+        chain = resolve(k, rec)
+        if chain is None:
+            leftover.append(k)
+            continue
+        coords, nid, apos, lens = chain
+        if not (sL[k] > maxlen):
+            row = dict(rec)
+            row['origin'] = 'keep'
+            if len(coords) >= 2:              # wie _canonicalize_to_detailed
+                row['geometry'] = LineString(coords)
+                L = lens.sum()
+                if np.isfinite(L) and L > 0:
+                    row['length'] = float(L)
+                row['_struct_ivals'] = struct_fractions(apos, lens, 0, len(apos))
+            keep_rows.append(row)
+        else:
+            queue.append((rec, chain, 0, len(apos)))
+
+    # ---------- 2) rekursiv halbieren (FIFO, wie Original) ----------
+    pbar = tqdm(total=len(queue), desc="Splitting work", unit="task", mininterval=1.0, file=sys.stdout)
+    while queue:
+        edge, chain, a, b = queue.popleft()
+        pbar.update(1)
+        coords, nid, apos, lens = chain
+        L = float(edge['length'])
+        if L <= maxlen:
+            r = dict(edge); r['origin'] = 'split'
+            split_rows.append(r)
+            continue
+        n = b - a
+        if L <= 0 or n < 2:
+            own_geometry_fallback(edge)
+            continue
+        bl = lens[a:b]
+        half = 0.5 * L
+        cum_fwd = np.cumsum(bl)
+        cum_bwd = np.cumsum(bl[::-1])
+        k_fwd = int(np.searchsorted(cum_fwd, half, side='left'))
+        k_bwd = int(np.searchsorted(cum_bwd, half, side='left'))
+        over_fwd = cum_fwd[k_fwd] - half if k_fwd < n else float('inf')
+        over_bwd = cum_bwd[k_bwd] - half if k_bwd < n else float('inf')
+        use_front = (over_fwd <= over_bwd)
+        cut = (k_fwd if use_front else (n - k_bwd))
+        if cut <= 0:
+            cut = 1
+        elif cut >= n:
+            cut = n - 1
+        c = a + cut
+        split_nodes_xy[str(int(nid[c]))] = (float(coords[c][0]), float(coords[c][1]))
+        for (x, y) in ((a, c), (c, b)):
+            part = make_block(edge, chain, x, y)
+            if float(part['length']) > maxlen:
+                key = (str(part['u']), str(part['v']), int(round(float(part['length']))),
+                       str(part.get('osmid')), int(y - x))
+                if key not in seen_parts:
+                    seen_parts.add(key)
+                    queue.append((part, chain, x, y))
+                    pbar.total += 1
+            else:
+                split_rows.append(part)
+    pbar.close()
+
+    print(f"Detail-Sequenzen: {stats['pair_ok']} per Koordinatenpaar "
+          f"(davon {stats['pair_flipped_edges']} mit gespiegelten Segmenten, "
+          f"{stats['pair_gap_edges']} mit {stats['pair_gap_segments']} "
+          f"aufgefuellten Luecken), {len(leftover)} ueber die alte Verkettung")
+    if n_fb_edges or n_fb_unsplittable:
+        print(f"Fallback-Splitting (eigene Geometrie): {n_fb_edges} Kante(n) -> "
+              f"{n_fb_parts} Teile; ungeteilt geblieben: {n_fb_unsplittable}")
+
+    all_rows = keep_rows + split_rows
+    out_cols = cols + [c for c in ('origin', '_struct_ivals') if c not in cols]
+    out = gpd.GeoDataFrame(pd.DataFrame(all_rows, columns=out_cols if all_rows else None),
+                           geometry='geometry', crs="EPSG:4326") if all_rows else None
+
+    # ---------- 3) Rest ueber die alte Implementierung ----------
+    if leftover:
+        rest, rest_nodes = short_edges(sim.iloc[leftover], gdf_edges_detailed, maxlen)
+        split_nodes_xy.update(rest_nodes)
+        out = rest if out is None else pd.concat([out, rest], ignore_index=True)
+    if out is None:
+        out = gpd.GeoDataFrame(columns=out_cols, geometry='geometry', crs="EPSG:4326")
+    if not out.crs:
+        out = out.set_crs("EPSG:4326", allow_override=True)
+    return out, split_nodes_xy
+
 
 def write_matsim_network(gdf_nodes, gdf_edges, epsg_code, output_path, nodes_without_z: set = None):
     """
@@ -2056,6 +2852,7 @@ def generate_network(
         smooth_rms_m: float = 1.0,
         sample_step_m: float = 5.0,
         dense_heights_csv: str = None,
+        split_impl: str = "fast",
 ):
     """Baut das MATSim-Netz. Wird `dense_heights_csv` gesetzt, wird zusaetzlich das
     im Hoehen-Schritt ohnehin berechnete DICHTE Fahrbahnprofil (lon, lat, z) als CSV
@@ -2077,7 +2874,9 @@ def generate_network(
 
     # --- Kanten kürzen ---
     print(f"\nShortening edges for area={area} with max_allowed_link_length={max_allowed_link_length} m ...")
-    gdf_edges_shortened, split_nodes_xy = short_edges(
+    # 'fast' (Default): array-basiert, gleiche Ausgabe; 'legacy': alte pandas-Schleife.
+    _short = short_edges if split_impl == "legacy" else short_edges_fast
+    gdf_edges_shortened, split_nodes_xy = _short(
         gdf_edges_simplified=gdf_edges_simplified,
         gdf_edges_detailed=gdf_edges_detailed,
         max_allowed_length=max_allowed_link_length

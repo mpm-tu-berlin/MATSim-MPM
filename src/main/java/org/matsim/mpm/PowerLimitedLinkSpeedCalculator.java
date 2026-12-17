@@ -131,7 +131,7 @@ public final class PowerLimitedLinkSpeedCalculator implements LinkSpeedCalculato
     private static double safeZ(Node n) {
         if (n == null) return Double.NaN;
         Coord c = n.getCoord();
-        if (c == null) return Double.NaN;
+        if (c == null || !c.hasZ()) return Double.NaN; // getZ() wirft ohne z
         double z = c.getZ();
         return Double.isFinite(z) ? z : Double.NaN;
     }
