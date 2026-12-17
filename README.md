@@ -1,6 +1,14 @@
-# matsim-example-project
+# MATSim-MPM
 
-A small example of how to use MATSim as a library.
+MATSim extension for battery electric trucks in Germany: physics-based energy consumption, charging-aware
+routing and mandatory driving breaks.
+
+**Start here:** [`scenarios/BETs/germany_1pct`](scenarios/BETs/germany_1pct/README.md) is a runnable example on the
+German road network. Vehicle parameters are explained in
+[`scenarios/BETs/vehicles_template`](scenarios/BETs/vehicles_template/README.md), the networks in
+[`python/network-generation/data`](python/network-generation/data/README.md).
+
+The project is based on the MATSim example project, whose general notes follow below.
 
 By default, this project uses the latest (pre-)release. In order to use a different version, edit `pom.xml`.
 
@@ -31,7 +39,7 @@ that the project is a maven project. If not: `Right click on pom.xml -> import a
 
 ### Java Version
 
-The project uses Java 11. Usually a suitable SDK is packaged within IntelliJ or Eclipse. Otherwise, one must install a 
+The project needs Java 17 or newer. Usually a suitable SDK is packaged within IntelliJ or Eclipse. Otherwise, one must install a 
 suitable sdk manually, which is available [here](https://openjdk.java.net/)
 
 ### Building and Running it locally
@@ -39,14 +47,16 @@ suitable sdk manually, which is available [here](https://openjdk.java.net/)
 You can build an executable jar-file by executing the following command:
 
 ```sh
-./mvnw clean package
+./mvnw clean package -DskipTests
 ```
 
 or on Windows:
 
 ```sh
-mvnw.cmd clean package
+mvnw.cmd clean package -DskipTests
 ```
+
+`-DskipTests` is needed because `RunMatsimTest` currently fails (its test config has no charger file).
 
 This will download all necessary dependencies (it might take a while the first time it is run) and create a file `matsim-example-project-0.0.1-SNAPSHOT.jar` in the top directory. This jar-file can either be double-clicked to start the MATSim GUI, or executed with Java on the command line:
 
