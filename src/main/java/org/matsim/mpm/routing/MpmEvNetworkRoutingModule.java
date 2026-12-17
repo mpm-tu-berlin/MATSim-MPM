@@ -48,6 +48,7 @@ import org.matsim.core.router.RoutingModule;
 import org.matsim.core.router.RoutingRequest;
 import org.matsim.core.router.util.LeastCostPathCalculator;
 import org.matsim.core.router.util.TravelTime;
+import org.matsim.mpm.LinkSpeedFactor;
 import org.matsim.facilities.Facility;
 import org.matsim.vehicles.Vehicle;
 
@@ -837,7 +838,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         double linkEnterTime = basicLeg.getDepartureTime().seconds();
         for (Link l : links) {
             //double travelT = travelTime.getLinkTravelTime(l, basicLeg.getDepartureTime().seconds(), null, null);
-            double travelT = l.getLength() / Math.min(maxVehicleSpeed(ev), l.getFreespeed());
+            double travelT = l.getLength() / (Math.min(maxVehicleSpeed(ev), l.getFreespeed()) * LinkSpeedFactor.of(l));
 
             double consumption = driveEnergyConsumption.calcEnergyConsumption(l, travelT, linkEnterTime)
                     + auxEnergyConsumption.calcEnergyConsumption(basicLeg.getDepartureTime().seconds(), travelT, l.getId());
@@ -859,7 +860,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         Map<Link, Double> travelTimes = new LinkedHashMap<>();
         for (Link l : links) {
             //double travelT = travelTime.getLinkTravelTime(l, basicLeg.getDepartureTime().seconds(), null, null);
-            double travelT = l.getLength() / Math.min(maxVehicleSpeed(ev), l.getFreespeed());
+            double travelT = l.getLength() / (Math.min(maxVehicleSpeed(ev), l.getFreespeed()) * LinkSpeedFactor.of(l));
             travelTimes.put(l, travelT);
         }
         return travelTimes;

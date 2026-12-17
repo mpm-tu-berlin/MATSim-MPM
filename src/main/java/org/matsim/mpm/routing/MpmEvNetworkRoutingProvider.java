@@ -35,6 +35,7 @@ import org.matsim.core.router.costcalculators.TravelDisutilityFactory;
 import org.matsim.core.router.util.LeastCostPathCalculator;
 import org.matsim.core.router.util.LeastCostPathCalculatorFactory;
 import org.matsim.core.router.util.TravelTime;
+import org.matsim.mpm.LinkSpeedFactor;
 import org.matsim.core.trafficmonitoring.FreeSpeedTravelTime;
 
 import com.google.inject.Inject;
@@ -154,7 +155,8 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
         // Use free-flow travel time capped at the vehicle's own maximumVelocity for deterministic routing.
         // This keeps planned leg travel times consistent with the QSim speed limit.
         TravelTime travelTime = (link, time, person, vehicle) ->
-                link.getLength() / Math.min(maxVehicleSpeed(person), link.getFreespeed(time));
+                link.getLength() / (Math.min(maxVehicleSpeed(person), link.getFreespeed(time))
+                        * LinkSpeedFactor.of(link));
 
         TravelDisutilityFactory travelDisutilityFactory = this.travelDisutilityFactories.get(routingMode);
         if (travelDisutilityFactory == null) {

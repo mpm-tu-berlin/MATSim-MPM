@@ -28,7 +28,27 @@ aus Linklänge und physikalisch erreichbarer Geschwindigkeit.
 - **Vorteil:** Die QSim rundet Fahrzeiten auf ganze Zeitschritte. Auf einem 200-m-Link bei 80 km/h (9 s) macht
   eine Sekunde bereits 11 % aus. Dieser Fehler gelangt so nicht in den Verbrauch, und 1-s-Zeitschritte
   reichen auch bei kurzen Links aus.
-- **Grenze:** Stau verlängert die Reisezeit, ändert aber den Verbrauch nicht.
+- **Grenze:** Stau in der QSim verlängert die Reisezeit, ändert aber den Verbrauch nicht.
+
+## Geschwindigkeiten im Netz
+
+Ein Lkw fährt höchstens `min(maximumVelocity, freespeed)`, am Berg begrenzt zusätzlich die Motorleistung.
+Typische Zeitverluste (Verkehr, Baustellen, kurzer Stand) kommen über das optionale Link-Attribut `speedFactor` dazu:
+
+```xml
+<link id="..." freespeed="25.0" ...>
+	<attributes>
+		<attribute name="speedFactor" class="java.lang.Double">0.9</attribute>
+	</attributes>
+</link>
+```
+
+- **`freespeed`:** Tempo bei freier Fahrt. Auf freien Autobahnen mindestens 25 m/s (90 km/h), damit dort die
+  `maximumVelocity` des Lkw zählt. Auf den übrigen Straßen das typische Lkw-Tempo.
+- **`speedFactor`:** Fahrtempo mit Zeitverlusten geteilt durch das Tempo bei freier Fahrt, größer als 0 und höchstens 1.
+  Er verlängert die Fahrzeit in QSim und Router (auch für die 4,5-h-Pause) und die Laufzeit der Nebenverbraucher.
+  Die Fahrwiderstände rechnen weiter mit dem Tempo ohne Faktor. Ohne Attribut gilt 1.
+- Wer `speedFactor` nutzt, darf die Zeitverluste nicht zusätzlich in `freespeed` einrechnen.
 
 ## Laden (Platzhalter)
 
@@ -46,5 +66,3 @@ Detaillierte Ladekurven folgen später.
   Messfahrten lag der Verbrauch deutlich zu hoch. Reichweiten fallen also eher zu kurz aus, der Ladebedarf eher zu hoch.
 - **Ladeleistung auf 1C begrenzt:** Ein Lkw lädt höchstens mit seiner Kapazität in kW, bei 279 kWh also mit
   279 kW. Der Router plant trotzdem mit `plug_power`, die geplanten Ladestopps sind dann zu kurz.
-- **Der langsamere Wert zählt:** Ein Lkw fährt höchstens `min(maximumVelocity, freespeed)`, am Berg begrenzt
-  zusätzlich die Motorleistung. Liegt `freespeed` unter `maximumVelocity`, fahren alle Lkw dort gleich schnell.

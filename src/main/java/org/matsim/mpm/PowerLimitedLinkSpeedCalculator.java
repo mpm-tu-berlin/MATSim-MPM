@@ -12,7 +12,9 @@ import org.matsim.utils.objectattributes.attributable.Attributes;
  * Begrenzt die Fahrgeschwindigkeit auf einem Link auf die Fahrzeug-Höchstgeschwindigkeit
  * und die physikalisch maximal erreichbare Leistungsgeschwindigkeit:
  *
- *   v_link = min(v_freespeed, v_vehicle_max, v_power_limited)
+ *   v_link = min(v_freespeed, v_vehicle_max, v_power_limited) * speedFactor
+ *
+ * speedFactor ist ein optionales Link-Attribut (Default 1.0), siehe {@link LinkSpeedFactor}.
  *
  * v_vehicle_max (maximumVelocity des VehicleType) muss hier selbst berücksichtigt
  * werden: Ein registrierter LinkSpeedCalculator ersetzt MATSims Standardberechnung
@@ -55,6 +57,11 @@ public final class PowerLimitedLinkSpeedCalculator implements LinkSpeedCalculato
 
     @Override
     public double getMaximumVelocity(QVehicle vehicle, Link link, double time) {
+        return drivingSpeed(vehicle, link, time) * LinkSpeedFactor.of(link);
+    }
+
+    /** Tempo bei freier Fahrt, ohne den Zeitfaktor des Links. */
+    private double drivingSpeed(QVehicle vehicle, Link link, double time) {
         double speedLimit = Math.min(link.getFreespeed(time), vehicle.getMaximumVelocity());
 
         // --- Fahrzeugparameter aus VehicleType-Attributen ---

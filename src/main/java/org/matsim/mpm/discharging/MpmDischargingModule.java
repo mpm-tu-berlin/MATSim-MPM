@@ -27,6 +27,7 @@ import org.matsim.contrib.ev.discharging.*;
 import org.matsim.contrib.ev.temperature.TemperatureService;
 import org.matsim.core.controler.AbstractModule;
 import org.matsim.core.mobsim.qsim.AbstractQSimModule;
+import org.matsim.mpm.LinkSpeedFactor;
 import org.matsim.mpm.PowerLimitedLinkSpeedCalculator;
 import org.matsim.vehicles.Vehicle;
 
@@ -107,7 +108,8 @@ public final class MpmDischargingModule extends AbstractModule {
                 }
                 double v = Math.min(link.getFreespeed(), vehicleMaxSpeedMs);
                 if (v <= 0.0) v = 1e-3; // numerische Absicherung
-                double tPhysical = link.getLength() / v;
+                // Nebenverbraucher laufen auch im Stau weiter -> Zeitfaktor des Links anwenden
+                double tPhysical = link.getLength() / (v * LinkSpeedFactor.of(link));
                 return calib.auxPowerW * tPhysical; // Joule
             };
         });

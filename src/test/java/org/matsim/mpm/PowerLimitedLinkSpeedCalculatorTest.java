@@ -13,16 +13,24 @@ import org.matsim.vehicles.VehicleType;
 import org.matsim.vehicles.VehicleUtils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Die QSim-Geschwindigkeit ist min(freespeed, maximumVelocity, Leistungsgrenze). */
 public class PowerLimitedLinkSpeedCalculatorTest {
 
     private static double speed(double freespeed, double vehicleMax, double deltaZ) {
+        return speed(freespeed, vehicleMax, deltaZ, null);
+    }
+
+    private static double speed(double freespeed, double vehicleMax, double deltaZ, Double speedFactor) {
         Network network = NetworkUtils.createNetwork();
         var from = NetworkUtils.createAndAddNode(network, Id.createNodeId("a"), new Coord(0, 0, 100));
         var to = NetworkUtils.createAndAddNode(network, Id.createNodeId("b"), new Coord(1000, 0, 100 + deltaZ));
         Link link = NetworkUtils.createAndAddLink(network, Id.createLinkId("ab"), from, to, 1000, freespeed, 2000, 2);
+        if (speedFactor != null) {
+            link.getAttributes().putAttribute(LinkSpeedFactor.ATTRIBUTE, speedFactor);
+        }
 
         VehicleType type = VehicleUtils.createVehicleType(Id.create("bet", VehicleType.class));
         type.setMaximumVelocity(vehicleMax);
@@ -44,6 +52,18 @@ public class PowerLimitedLinkSpeedCalculatorTest {
     @Test
     public void freespeedLimitsBelowVehicleMaximum() {
         assertEquals(13.89, speed(13.89, 22.22, 0), 1e-9);
+    }
+
+    @Test
+    public void speedFactorScalesDrivingSpeed() {
+        assertEquals(22.22 * 0.9, speed(33.33, 22.22, 0, 0.9), 1e-9);
+        assertEquals(speed(33.33, 22.22, 60) * 0.9, speed(33.33, 22.22, 60, 0.9), 1e-9);
+    }
+
+    @Test
+    public void invalidSpeedFactorIsRejected() {
+        assertThrows(IllegalArgumentException.class, () -> speed(33.33, 22.22, 0, 0.0));
+        assertThrows(IllegalArgumentException.class, () -> speed(33.33, 22.22, 0, 93.0));
     }
 
     @Test
