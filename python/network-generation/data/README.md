@@ -70,6 +70,22 @@ because straight OSM segments without intermediate points are not split. About 4
 5 % of the links are slightly shorter than the straight line between their nodes
 (mostly about 1 m, at most 10 m).
 
+**Known limitation: wrong heights on recently built motorways.** Where the terrain
+model is older than the road, the network follows the former terrain. Known locations
+(all four networks, centre as lat, lon):
+
+| Location | Centre | Affected stretch | Max. grade in the network |
+|---|---|---|---|
+| A 44 at the Garzweiler open-pit mine | 51.067, 6.484 | about 6 km | 34 % |
+| A 44 in northern Hesse | 51.122, 9.976 | about 6 km | 25 % |
+| A 49 | 50.950, 9.178 | about 10 km | 19 % |
+| A 49, further south | 50.718, 9.051 and 50.771, 9.034 | about 3 and 5 km | 12 % |
+
+Energy consumption on these stretches is not reliable. In total, 214 motorway links
+(21 km of 26,166 km, standard network) are steeper than 8 %. 85 of them are at the
+locations above, the others are scattered over 78 places, mostly one or two links each,
+and have not been checked individually.
+
 Older scenarios use EPSG:25832: transform plans to EPSG:4839 and assign chargers to
 the new link IDs.
 
