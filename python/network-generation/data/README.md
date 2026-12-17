@@ -48,27 +48,48 @@ Run the scripts in order to regenerate all intermediate and output files:
 05_smooth_matsim_network.py
     → Germany_max_*_smoothened_*.xml.gz
 ```
-## Tracked network: `germany_network_250m_V8.xml.gz`
+## Germany networks
 
-Current Germany network: 32 MB, 481,733 nodes (all with z), 727,634 links,
-115,842 km, EPSG:4839. Built on 2026-12-15 from the Geofabrik extract
-`germany-latest.osm.pbf` (OSM data as of 2026-10-17) and the DTM Germany 20m v3b
-by Sonny. Target link length is 250 m; about 32,400 links are longer (up to
-3.5 km) because single OSM segments are not split.
+**Standard: `germany_network_200m_V8_osm20260101_clean.xml.gz`** (maximum link length 200 m,
+OSM data as of 2026-01-01). Use this one unless you need another variant.
+
+| File (all EPSG:4839, all nodes with z) | Max. link length | OSM data | Nodes | Links | Length |
+|---|---|---|---|---|---|
+| **`germany_network_200m_V8_osm20260101_clean.xml.gz`** (standard) | 200 m | 2026-01-01 | 549,502 | 840,937 | 113,351 km |
+| `germany_network_250m_V8_osm20260101_clean.xml.gz` | 250 m | 2026-01-01 | 455,335 | 700,773 | 113,314 km |
+| `germany_network_200m_V8_clean.xml.gz` | 200 m | 2026-10-17 | 550,306 | 841,481 | 113,202 km |
+| `germany_network_250m_V8_clean.xml.gz` | 250 m | 2026-10-17 | 455,804 | 701,037 | 113,162 km |
+
+All four were tested with MATSim (24 h, about 10,000 trucks, one iteration).
+`_clean` means reduced to the largest strongly connected component (like MATSim's
+NetworkCleaner). Without this step routing aborts, because about 5 % of the nodes are
+one-way stubs at the border or at roads of classes that are not included.
+
+Between 11 and 16 % of the length lies on links above the maximum (up to 3.5 km),
+because straight OSM segments without intermediate points are not split. About 4 to
+5 % of the links are slightly shorter than the straight line between their nodes
+(mostly about 1 m, at most 10 m).
+
+Older scenarios use EPSG:25832: transform plans to EPSG:4839 and assign chargers to
+the new link IDs.
+
+Build (standard network, for 250 m set `--max-length 250`):
 
 ```
-python 01_save_filtered_osm_locally.py --out-prefix data/germany_V6
+python 01_save_filtered_osm_locally.py --pbf data/germany-260101.osm.pbf \
+    --pbf-url https://download.geofabrik.de/europe/germany-260101.osm.pbf \
+    --out-prefix data/germany_osm20260101
 python 04_build_matsim_network_from_local_osm_and_kdtree.py --area Germany \
-    --max-length 250 --version V8 \
-    --simplified-gpkg data/germany_V6_simplified_DF.gpkg \
-    --detailed-gpkg data/germany_V6_detailed_sorted_DF.gpkg \
-    --output data/germany_network_250m_V8.xml.gz \
-    --dense-heights-csv data/germany_dense_heights_V8.csv
+    --max-length 200 --version V8 \
+    --simplified-gpkg data/germany_osm20260101_simplified_DF.gpkg \
+    --detailed-gpkg data/germany_osm20260101_detailed_sorted_DF.gpkg \
+    --output data/germany_network_200m_V8_osm20260101.xml.gz
+python clean_network.py data/germany_network_200m_V8_osm20260101.xml.gz
 ```
 
-V6 and V7 only differ from V8 in node heights, so V8 uses the V6 GPKGs. The GPKGs,
-`germany_dense_heights_V8.csv` and the list of border nodes
-(`germany_V6_simplified_DF_border_nodes.csv`) are not tracked.
+The variants with OSM data as of 2026-10-17 were built the same way from
+`germany-latest.osm.pbf` (GPKGs `data/germany_V6_*`). Elevations come from the DTM
+Germany 20m v3b by Sonny. GPKGs, PBF files and raw networks are not tracked.
 
 Changes compared to V4:
 - Roads that were missing because of broken detail chains are included.
