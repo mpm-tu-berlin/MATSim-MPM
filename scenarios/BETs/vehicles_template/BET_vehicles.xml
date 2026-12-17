@@ -14,7 +14,7 @@
 		<description>BET Sattelzug, VECTO-Gruppe 5</description>
 
 		<!-- ANPASSEN: Höchstgeschwindigkeit [m/s]. Startwert 22.22 m/s = 80 km/h.
-		     Wirkt derzeit nur auf den Verbrauch, siehe README. -->
+		     Gilt für Verbrauch, QSim und Router. -->
 		<maximumVelocity meterPerSecond="22.22"/>
 
 		<engineInformation>

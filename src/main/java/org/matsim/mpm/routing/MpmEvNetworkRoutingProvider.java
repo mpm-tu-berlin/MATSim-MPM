@@ -8,7 +8,12 @@ import java.util.Set;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.matsim.api.core.v01.Id;
+import org.matsim.api.core.v01.TransportMode;
 import org.matsim.api.core.v01.network.Network;
+import org.matsim.api.core.v01.population.Person;
+import org.matsim.contrib.ev.fleet.ElectricVehicleSpecification;
+import org.matsim.vehicles.Vehicle;
 import org.matsim.api.core.v01.population.PopulationFactory;
 import org.matsim.contrib.ev.EvConfigGroup;
 import org.matsim.core.config.ConfigGroup;
@@ -112,6 +117,19 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
 
     private final String mode;
 
+    /** maximumVelocity des E-Fahrzeugs der Person; ohne E-Fahrzeug der bisherige Festwert. */
+    private double maxVehicleSpeed(Person person) {
+        if (person != null) {
+            String suffix = mode.equals(TransportMode.car) ? "" : "_" + mode;
+            ElectricVehicleSpecification ev = electricFleetSpecification.getVehicleSpecifications()
+                    .get(Id.create(person.getId() + suffix, Vehicle.class));
+            if (ev != null) {
+                return MpmEvNetworkRoutingModule.maxVehicleSpeed(ev);
+            }
+        }
+        return MpmEvNetworkRoutingModule.DEFAULT_MAX_VEHICLE_SPEED;
+    }
+
     @Override
     public RoutingModule get() {
         log.debug("requesting network routing module with routingMode=" + routingMode + ";\tmode=" + mode);
@@ -133,10 +151,10 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
             }
         }
 
-        // Use free-flow travel time capped at truck max speed (65 km/h) for deterministic routing.
-        // This ensures planned leg travel times match actual QSim driving times.
+        // Use free-flow travel time capped at the vehicle's own maximumVelocity for deterministic routing.
+        // This keeps planned leg travel times consistent with the QSim speed limit.
         TravelTime travelTime = (link, time, person, vehicle) ->
-                link.getLength() / Math.min(MpmEvNetworkRoutingModule.MAX_VEHICLE_SPEED, link.getFreespeed(time));
+                link.getLength() / Math.min(maxVehicleSpeed(person), link.getFreespeed(time));
 
         TravelDisutilityFactory travelDisutilityFactory = this.travelDisutilityFactories.get(routingMode);
         if (travelDisutilityFactory == null) {

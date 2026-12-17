@@ -9,7 +9,7 @@
 |---|---|
 | `payload` | Zuladung in kg. Die Vorlage steht auf 0 (Leerfahrt). Pro Beladung einen eigenen `vehicleType` anlegen. |
 | `energyCapacityInKWhOrLiters` | Batteriekapazität in kWh. 279 ist nur ein Startwert und für den Fernverkehr knapp. |
-| `maximumVelocity` | Startwert 22,22 m/s (80 km/h). Konstant 80 km/h unterschätzt die reale Geschwindigkeit und damit den Luftwiderstand. Ein gemessenes Geschwindigkeitsprofil kann bei Bedarf nachgereicht werden. |
+| `maximumVelocity` | Startwert 22,22 m/s (80 km/h). Konstant 80 km/h unterschätzt die reale Geschwindigkeit und damit den Luftwiderstand. Gemessene Werte kommen aus der separaten Übergabe zu den Geschwindigkeiten. Für unterschiedlich schnelle Lkw je Geschwindigkeit einen eigenen `vehicleType` anlegen. |
 | `vehicle id` | Ein Eintrag pro Lkw, gleiche ID wie die Person in der Plans-Datei. |
 
 `mass`, `maxMotorPowerW`, `cdXA` und `rollingC` können zunächst so bleiben.
@@ -46,5 +46,5 @@ Detaillierte Ladekurven folgen später.
   Messfahrten lag der Verbrauch deutlich zu hoch. Reichweiten fallen also eher zu kurz aus, der Ladebedarf eher zu hoch.
 - **Ladeleistung auf 1C begrenzt:** Ein Lkw lädt höchstens mit seiner Kapazität in kW, bei 279 kWh also mit
   279 kW. Der Router plant trotzdem mit `plug_power`, die geplanten Ladestopps sind dann zu kurz.
-- **`maximumVelocity` wirkt nur auf den Verbrauch:** In der QSim fahren Lkw bis zum `freespeed` des Links, der
-  Router plant fest mit 65 km/h. Abhilfe für die QSim: `freespeed` im Netz auf die Lkw-Geschwindigkeit begrenzen.
+- **Der langsamere Wert zählt:** Ein Lkw fährt höchstens `min(maximumVelocity, freespeed)`, am Berg begrenzt
+  zusätzlich die Motorleistung. Liegt `freespeed` unter `maximumVelocity`, fahren alle Lkw dort gleich schnell.
