@@ -7,7 +7,6 @@ gemessenen Höhen gehalten, mit Schwerpunkt Brücken und Tunnel.
 
 Referenzflächen (--ref):
   net_std   Standardnetz (200 m, OSM 2026-01-01)
-  net_V8    250 m, OSM 2026-10-17
   dense_V2  germany_dense_heights_V2.zip  (dichtes, geglättetes,
             bauwerks-linearisiertes Fahrbahnprofil der Pipeline, ~5 m Raster)
   net_V2 / net_V1 / net_V0   die MATSim-Netze (250-m-Links) — zeigen zusätzlich
@@ -63,7 +62,6 @@ REFS = {
     # V8 (2026-12-15) = gleicher OSM-Stand, fehlende Kanten ergaenzt, an der
     # Staatsgrenze abgeschnitten, Kreuzungs- und Bauwerkshoehen korrigiert.
     "net_std": ("net", _SCRIPT_DIR / "data" / "germany_network_200m_V8_osm20260101_clean.xml.gz"),
-    "net_V8": ("net", _SCRIPT_DIR / "data" / "germany_network_250m_V8_clean.xml.gz"),
     "net_V4": ("net", _SCRIPT_DIR / "data" / "germany_network_250m_V4.xml.gz"),
     "net_V3": ("net", _NETGEN / "data" / "germany_network_250m_V3.xml.gz"),
     "net_V2": ("net", _NETGEN / "data" / "germany_network_250m_V2.xml.gz"),

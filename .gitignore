@@ -65,9 +65,6 @@ python/network-generation/data/*
 !python/network-generation/data/README.md
 !python/network-generation/data/germany_network_250m_V4.xml.gz
 !python/network-generation/data/germany_network_200m_V8_osm20260101_clean.xml.gz
-!python/network-generation/data/germany_network_250m_V8_osm20260101_clean.xml.gz
-!python/network-generation/data/germany_network_200m_V8_clean.xml.gz
-!python/network-generation/data/germany_network_250m_V8_clean.xml.gz
 python/network-generation/cache/
 python/network-generation/old/
 
