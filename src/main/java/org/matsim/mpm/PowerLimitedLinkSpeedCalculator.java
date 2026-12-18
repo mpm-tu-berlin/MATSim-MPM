@@ -6,6 +6,7 @@ import org.matsim.api.core.v01.network.Node;
 import org.matsim.core.mobsim.qsim.qnetsimengine.QVehicle;
 import org.matsim.core.mobsim.qsim.qnetsimengine.linkspeedcalculator.LinkSpeedCalculator;
 import org.matsim.mpm.discharging.CalibrationParams;
+import org.matsim.mpm.discharging.TripPayload;
 import org.matsim.utils.objectattributes.attributable.Attributes;
 
 /**
@@ -39,6 +40,8 @@ import org.matsim.utils.objectattributes.attributable.Attributes;
  * Fahrzeugparameter werden aus den VehicleType-Attributen gelesen (selbe
  * Attribute wie in MpmDischargingModule):
  *   mass, payload, cdXA, rollingC, maxMotorPowerW
+ * Liefert der {@link TripPayload.Lookup} eine Zuladung fuer die aktuelle Fahrt,
+ * ersetzt sie das payload des VehicleType.
  *
  * Der Kalibrierungsparameter tractionEfficiency aus CalibrationParams
  * skaliert die verfuegbare mechanische Leistung und ist damit direkt in
@@ -50,9 +53,16 @@ public final class PowerLimitedLinkSpeedCalculator implements LinkSpeedCalculato
     private static final double MAX_GRADE = 0.15;  // Maximale beruecksichtigte Steigung [-]
 
     private final CalibrationParams calib;
+    private final TripPayload.Lookup tripPayload;
 
     public PowerLimitedLinkSpeedCalculator(CalibrationParams calib) {
+        this(calib, TripPayload.Lookup.NONE);
+    }
+
+    /** @param tripPayload Zuladung der aktuellen Fahrt je Fahrzeug; NaN = payload des VehicleType */
+    public PowerLimitedLinkSpeedCalculator(CalibrationParams calib, TripPayload.Lookup tripPayload) {
         this.calib = calib;
+        this.tripPayload = tripPayload;
     }
 
     @Override
@@ -67,7 +77,10 @@ public final class PowerLimitedLinkSpeedCalculator implements LinkSpeedCalculato
         // --- Fahrzeugparameter aus VehicleType-Attributen ---
         Attributes attrs = vehicle.getVehicle().getType().getEngineInformation().getAttributes();
         double mass           = attrOrDefault(attrs, "mass",           12_000.0);
-        double payload        = attrOrDefault(attrs, "payload",             0.0);
+        double payload        = tripPayload.payloadAt(vehicle.getId(), time);
+        if (Double.isNaN(payload)) {
+            payload           = attrOrDefault(attrs, "payload",             0.0);
+        }
         // cdXA/rollingC: kalibrierter Wert hat Vorrang, sonst Fahrzeugwert aus vehicles.xml.
         double cdXA           = Double.isFinite(calib.cdXA)
                 ? calib.cdXA : attrOrDefault(attrs, "cdXA", 5.5);

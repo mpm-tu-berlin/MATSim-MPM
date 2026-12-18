@@ -37,10 +37,13 @@ public final class MpmDynamicBetDriveEnergyConsumption implements DriveEnergyCon
     private static final double MIN_SPEED = 0.1;    // [m/s] – Untergrenze zur Vermeidung von Division durch 0
 
     // Fahrzeugparameter
-    private final double mSum;             // Masse + Zuladung [kg]
-    private final double mInertia;         // Effektive Traegheitsmasse [kg]: mass*cb + payload (cb nur auf Fahrzeugmasse)
+    private final double mass;             // Leermasse [kg]
+    private final double inertiaC;         // Faktor rotierende Massen [-], nur auf die Leermasse
+    // Von der Zuladung abhaengig, aenderbar ueber setPayload (Be-/Entladen zwischen Fahrten)
+    private double mSum;                   // Masse + Zuladung [kg]
+    private double mInertia;               // Effektive Traegheitsmasse [kg]: mass*cb + payload (cb nur auf Fahrzeugmasse)
+    private double ft;                     // Rollwiderstandsbeiwert [-]
     private final double tractionEfficiency; // Gesamteffizienz Batterie->Rad bei Traktion [-]
-    private final double ft;               // Rollwiderstandsbeiwert [-]
     private final double fa;               // 0.5 * rho * Cd * A [kg/m]
 
     // Rekuperation
@@ -82,10 +85,10 @@ public final class MpmDynamicBetDriveEnergyConsumption implements DriveEnergyCon
             double vehicleMaxSpeedMs,
             Path debugCsvPath, String vehicleId
     ) {
-        this.mSum = mass + payload;
-        this.mInertia = mass * inertiaC + payload;  // cb nur auf Fahrzeugmasse (rotierende Massen), Payload = 1.0
+        this.mass = mass;
+        this.inertiaC = inertiaC;
+        setPayload(payload, rollingC);
         this.tractionEfficiency = tractionEfficiency;
-        this.ft = rollingC;
         this.fa = cdXA;
 
         this.recupEfficiency = recupEfficiency;
@@ -97,6 +100,19 @@ public final class MpmDynamicBetDriveEnergyConsumption implements DriveEnergyCon
 
         this.debugCsvPath = debugCsvPath;
         this.vehicleId = vehicleId;
+    }
+
+    /**
+     * Setzt eine neue Zuladung, z. B. nach Be- oder Entladen zwischen zwei Fahrten.
+     *
+     * @param payload  Zuladung [kg]
+     * @param rollingC Rollwiderstandsbeiwert fuer die neue Gesamtmasse (bei lastabhaengigem c_r
+     *                 vorher mit {@link #effectiveRollingC} berechnen) [-]
+     */
+    public void setPayload(double payload, double rollingC) {
+        this.mSum = mass + payload;
+        this.mInertia = mass * inertiaC + payload;  // cb nur auf Fahrzeugmasse (rotierende Massen), Payload = 1.0
+        this.ft = rollingC;
     }
 
     @Override

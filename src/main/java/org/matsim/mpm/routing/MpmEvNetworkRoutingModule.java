@@ -49,6 +49,8 @@ import org.matsim.core.router.RoutingRequest;
 import org.matsim.core.router.util.LeastCostPathCalculator;
 import org.matsim.core.router.util.TravelTime;
 import org.matsim.mpm.LinkSpeedFactor;
+import org.matsim.mpm.discharging.MpmDischargingModule.RoutingConsumptionFactory;
+import org.matsim.mpm.discharging.TripPayload;
 import org.matsim.facilities.Facility;
 import org.matsim.vehicles.Vehicle;
 
@@ -83,7 +85,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     private final ChargingInfrastructureSpecification chargingInfrastructureSpecification;
     private final Random random = MatsimRandom.getLocalInstance();
     private final TravelTime travelTime;
-    private final DriveEnergyConsumption.Factory driveConsumptionFactory;
+    private final RoutingConsumptionFactory routingConsumptionFactory;
     private final AuxEnergyConsumption.Factory auxConsumptionFactory;
     private final String stageActivityModePrefix;
     private final String vehicleSuffix;
@@ -153,7 +155,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     MpmEvNetworkRoutingModule(final String mode, final Network network, RoutingModule delegate,
                               ElectricFleetSpecification electricFleet,
                               ChargingInfrastructureSpecification chargingInfrastructureSpecification, TravelTime travelTime,
-                              DriveEnergyConsumption.Factory driveConsumptionFactory, AuxEnergyConsumption.Factory auxConsumptionFactory,
+                              RoutingConsumptionFactory routingConsumptionFactory, AuxEnergyConsumption.Factory auxConsumptionFactory,
                               EvConfigGroup evConfigGroup, ChargerWaitingTimeTracker waitingTimeTracker,
                               List<RestAreaSpecification> restAreas,
                               RouteDetourTracker routeDetourTracker) {
@@ -164,7 +166,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         this.mode = mode;
         this.electricFleet = electricFleet;
         this.chargingInfrastructureSpecification = chargingInfrastructureSpecification;
-        this.driveConsumptionFactory = driveConsumptionFactory;
+        this.routingConsumptionFactory = routingConsumptionFactory;
         this.auxConsumptionFactory = auxConsumptionFactory;
         stageActivityModePrefix = mode + VehicleChargingHandler.CHARGING_IDENTIFIER;
         this.evConfigGroup = evConfigGroup;
@@ -192,8 +194,10 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
             double basicDistance = basicLeg.getRoute().getDistance();
             double basicTime = basicLeg.getTravelTime().seconds();
             ElectricVehicleSpecification ev = electricFleet.getVehicleSpecifications().get(evId);
+            // Zuladung dieser Fahrt [kg] aus der Startaktivitaet (Trip-Attribute); NaN = Fahrzeugtyp
+            final double payload = TripPayload.of(request.getAttributes());
 
-            StopPlan stopPlan = computeStops(basicLeg, ev, ev.getInitialCharge(), false, 0.0);
+            StopPlan stopPlan = computeStops(basicLeg, ev, payload, ev.getInitialCharge(), false, 0.0);
             if (stopPlan.isEmpty()) {
                 return basicRoute;
             }
@@ -226,7 +230,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                         DefaultRoutingRequest.of(lastFrom, toFacility, lastArrivaltime, person, request.getAttributes()));
                 Leg remainingBasicLeg = (Leg) remainingBasicRoute.get(0);
 
-                StopPlan plan = computeStops(remainingBasicLeg, ev, currentEnergy, nextIsRest, timeInCurrentSegment);
+                StopPlan plan = computeStops(remainingBasicLeg, ev, payload, currentEnergy, nextIsRest, timeInCurrentSegment);
 
                 if (plan.isEmpty()) {
                     stagedRoute.addAll(remainingBasicRoute); // final direct leg — no more stops needed
@@ -442,7 +446,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                     }
 
                     // Actual energy consumed on this sub-leg for accurate state tracking.
-                    double subLegConsumption = estimateConsumption(ev, subLeg)
+                    double subLegConsumption = estimateConsumption(ev, payload, subLeg)
                             .values().stream().mapToDouble(Double::doubleValue).sum();
                     double energyAtCharger = Math.max(0.0, currentEnergy - subLegConsumption);
 
@@ -512,7 +516,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                                 lastFrom, stopFacility, lastArrivaltime, person, request.getAttributes()));
                         Leg leg = (Leg) seg.get(0);
                         // Update energy from actual sub-leg consumption.
-                        double legConsumption = estimateConsumption(ev, leg)
+                        double legConsumption = estimateConsumption(ev, payload, leg)
                                 .values().stream().mapToDouble(Double::doubleValue).sum();
                         currentEnergy = Math.max(0.0, currentEnergy - legConsumption);
                         lastArrivaltime = leg.getDepartureTime().seconds() + leg.getTravelTime().seconds();
@@ -570,11 +574,13 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
      * (11-h overnight rest), alternating after each timing stop. Energy stops use reason {@code "Energy"}.
      * All stops carry their cumulative energy consumption from trip start in
      * {@link StopPlan#cumulativeConsumptionToStop}.
+     *
+     * @param payload Zuladung der Fahrt [kg]; NaN = Zuladung des Fahrzeugtyps
      */
-    private StopPlan computeStops(Leg basicLeg, ElectricVehicleSpecification ev,
+    private StopPlan computeStops(Leg basicLeg, ElectricVehicleSpecification ev, double payload,
                                    double initialEnergy, boolean firstIsRest,
                                    double timeAlreadyDrivenInSegment) {
-        Map<Link, Double> estimatedEnergyConsumption = estimateConsumption(ev, basicLeg);
+        Map<Link, Double> estimatedEnergyConsumption = estimateConsumption(ev, payload, basicLeg);
         Map<Link, Double> estimatedTravelTime = estimateTravelTime(ev, basicLeg);
 
         double totalConsumption = estimatedEnergyConsumption.values().stream()
@@ -825,11 +831,12 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         return nearest; // KNN-order = closest first
     }
 
-    private Map<Link, Double> estimateConsumption(ElectricVehicleSpecification ev, Leg basicLeg) {
+    private Map<Link, Double> estimateConsumption(ElectricVehicleSpecification ev, double payload, Leg basicLeg) {
         Map<Link, Double> consumptions = new LinkedHashMap<>();
         NetworkRoute route = (NetworkRoute)basicLeg.getRoute();
         List<Link> links = NetworkUtils.getLinks(network, route.getLinkIds());
-        ElectricVehicle pseudoVehicle = ElectricFleetUtils.create(ev, driveConsumptionFactory, auxConsumptionFactory,
+        ElectricVehicle pseudoVehicle = ElectricFleetUtils.create(ev,
+                v -> routingConsumptionFactory.create(v, payload), auxConsumptionFactory,
                 v -> charger -> {
                     throw new UnsupportedOperationException();
                 } );

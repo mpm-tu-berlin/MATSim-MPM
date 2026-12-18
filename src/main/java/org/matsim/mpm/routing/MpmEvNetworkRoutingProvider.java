@@ -20,7 +20,6 @@ import org.matsim.api.core.v01.population.PopulationFactory;
 import org.matsim.contrib.ev.EvConfigGroup;
 import org.matsim.core.config.ConfigGroup;
 import org.matsim.contrib.ev.discharging.AuxEnergyConsumption;
-import org.matsim.contrib.ev.discharging.DriveEnergyConsumption;
 import org.matsim.contrib.ev.fleet.ElectricFleetSpecification;
 import org.matsim.contrib.ev.infrastructure.ChargingInfrastructureSpecification;
 import org.matsim.mpm.stats.ChargerWaitingTimeTracker;
@@ -42,7 +41,6 @@ import org.matsim.core.trafficmonitoring.FreeSpeedTravelTime;
 
 import com.google.inject.Inject;
 import com.google.inject.Provider;
-import com.google.inject.name.Named;
 
 import org.matsim.mpm.discharging.MpmDischargingModule;
 
@@ -82,9 +80,9 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
 
     // Debug-freie Factory (C1): identische Physik wie die QSim-Factory, aber ohne
     // resistance_debug.csv — Router-Schaetzungen kontaminieren die CSV nicht mehr.
+    // Rechnet mit der Zuladung der geplanten Fahrt (TripPayload).
     @Inject
-    @Named(MpmDischargingModule.ROUTING_FACTORY)
-    private DriveEnergyConsumption.Factory driveConsumptionFactory;
+    private MpmDischargingModule.RoutingConsumptionFactory routingConsumptionFactory;
 
     @Inject
     private AuxEnergyConsumption.Factory auxConsumptionFactory;
@@ -243,7 +241,7 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
             return new MpmEvNetworkRoutingModule(mode, filteredNetwork,
                     DefaultRoutingModules.createPureNetworkRouter(mode, populationFactory, filteredNetwork, routeAlgo),
                     electricFleetSpecification, chargingInfrastructureSpecification, travelTime,
-                    driveConsumptionFactory, auxConsumptionFactory, EvConfigGroup.get(config),
+                    routingConsumptionFactory, auxConsumptionFactory, EvConfigGroup.get(config),
                     chargerWaitingTimeTracker, restAreas,
                     routeDetourTracker);
         }

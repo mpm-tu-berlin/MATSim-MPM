@@ -7,12 +7,40 @@
 
 | Parameter | Hinweis |
 |---|---|
-| `payload` | Zuladung in kg. Die Vorlage steht auf 0 (Leerfahrt). Pro Beladung einen eigenen `vehicleType` anlegen. |
+| `payload` | Zuladung in kg. Die Vorlage steht auf 0 (Leerfahrt). Gilt für alle Fahrten ohne eigene Angabe, siehe [Zuladung je Fahrt](#zuladung-je-fahrt). |
 | `energyCapacityInKWhOrLiters` | Batteriekapazität in kWh. 279 ist nur ein Startwert und für den Fernverkehr knapp. |
 | `maximumVelocity` | Startwert 22,22 m/s (80 km/h). Konstant 80 km/h unterschätzt die reale Geschwindigkeit und damit den Luftwiderstand. Gemessene Werte kommen aus der separaten Übergabe zu den Geschwindigkeiten. Für unterschiedlich schnelle Lkw je Geschwindigkeit einen eigenen `vehicleType` anlegen. |
 | `vehicle id` | Ein Eintrag pro Lkw, gleiche ID wie die Person in der Plans-Datei. |
 
 `mass`, `maxMotorPowerW`, `cdXA` und `rollingC` können zunächst so bleiben.
+
+## Zuladung je Fahrt
+
+Ändert sich die Zuladung unterwegs (z. B. Autotransporter, die bei Händlern abladen), steht sie in der Plans-Datei
+als Attribut `payload` (kg) an der Aktivität, von der die Fahrt startet:
+
+```xml
+<activity type="depot" link="..." end_time="07:30:00">
+	<attributes>
+		<attribute name="payload" class="java.lang.Double">16000.0</attribute>
+	</attributes>
+</activity>
+<leg mode="car"/>
+<activity type="dealer" link="..." end_time="10:00:00">
+	<attributes>
+		<attribute name="payload" class="java.lang.Double">6000.0</attribute>
+	</attributes>
+</activity>
+```
+
+- Der Wert gilt für die ganze Fahrt bis zur nächsten Aktivität, auch über Lade- und Ruhestopps hinweg.
+- Ohne Attribut gilt das `payload` des Fahrzeugtyps. Dabei wird der Wert der vorigen Fahrt **nicht**
+  übernommen, deshalb jede Aktivität mit abweichender Zuladung beschriften.
+- Das Attribut gehört an die Aktivität, nicht ans Leg: Beim Routen ersetzt MATSim die Legs, Leg-Attribute gehen
+  dabei verloren.
+- Die Zuladung wirkt auf Verbrauch (Masse, Trägheit, lastabhängiger Rollwiderstand), auf das Tempo am Berg und auf
+  die Ladeplanung des Routers. Ein Fahrzeug, eine Batterie: Der Ladestand läuft über alle Fahrten weiter.
+- Der Luftwiderstand (`cdXA`) bleibt je Fahrzeugtyp fest.
 
 ## Kalibrierung
 

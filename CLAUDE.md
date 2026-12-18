@@ -48,6 +48,7 @@ This is **MATSim-MPM**: a MATSim extension for simulating **Battery Electric Tru
   - `MpmDynamicBetDriveEnergyConsumption` — full physics model (rolling resistance, aerodynamic drag, grade from z-coords, recuperation, mass=12t default). Precomputes power lookup tables.
   - `BetDriveEnergyConsumption` — simple fixed-rate model (1200 Wh/km)
   - `CalibrationParams` — loads `.properties` files for Optuna parameter optimization
+  - `TripPayload` / `TripPayloadTracker` — optional per-trip payload: activity attribute `payload` [kg] on the trip's origin activity (not the leg, MATSim drops leg attributes on rerouting; the router gets it as trip attributes). The tracker (event handler) records per vehicle from which time which payload applies; the QSim consumption and `PowerLimitedLinkSpeedCalculator` look it up by link enter time. Without the attribute, the vehicle type's `payload` applies.
 
 - **`routing/`** — EV-aware routing with charging stop insertion. `MpmEvNetworkRoutingModule` is the central class and implements iterative sub-leg routing:
   1. **`calcRoute()`**: Two-pass penalty system (penalize congested chargers), then a loop that repeatedly calls `computeStops()` on the remaining route, takes the first stop, routes to it, updates state (energy, driving time, rest flag), and continues.

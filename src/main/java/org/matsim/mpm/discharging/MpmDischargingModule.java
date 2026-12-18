@@ -24,6 +24,7 @@ import org.matsim.api.core.v01.network.Link;
 import org.matsim.api.core.v01.network.Network;
 import org.matsim.contrib.ev.EvModule;
 import org.matsim.contrib.ev.discharging.*;
+import org.matsim.contrib.ev.fleet.ElectricVehicle;
 import org.matsim.contrib.ev.temperature.TemperatureService;
 import org.matsim.core.controler.AbstractModule;
 import org.matsim.core.mobsim.qsim.AbstractQSimModule;
@@ -33,7 +34,6 @@ import org.matsim.vehicles.Vehicle;
 
 import com.google.inject.Provider;
 import com.google.inject.Singleton;
-import com.google.inject.name.Names;
 
 import java.nio.file.Path;
 
@@ -42,8 +42,15 @@ import java.nio.file.Path;
  */
 public final class MpmDischargingModule extends AbstractModule {
 
-    /** Named-Binding fuer die Debug-freie Verbrauchs-Factory des EV-Routers (C1). */
-    public static final String ROUTING_FACTORY = "mpmRoutingConsumption";
+    /**
+     * Verbrauchsmodell fuer die Schaetzung im EV-Router: physikalisch identisch zur QSim, aber ohne
+     * Debug-CSV (C1) und mit der Zuladung der geplanten Fahrt statt der aus der QSim.
+     */
+    @FunctionalInterface
+    public interface RoutingConsumptionFactory {
+        /** @param payloadKg Zuladung der Fahrt [kg]; NaN = Zuladung des Fahrzeugtyps */
+        DriveEnergyConsumption create(ElectricVehicle ev, double payloadKg);
+    }
 
     @Override
     public void install() {
@@ -59,24 +66,28 @@ public final class MpmDischargingModule extends AbstractModule {
         Path debugCsvPath = "off".equals(System.getProperty("mpm.resistanceDebugCsv"))
                 ? null : Path.of(outputDir).resolve("resistance_debug.csv");
 
-        // QSim-Factory schreibt die Debug-CSV. Die Routing-Factory (Named-Binding,
-        // injiziert in MpmEvNetworkRoutingProvider) ist physikalisch identisch,
-        // aber OHNE CSV -> Router-Schaetzrows kontaminieren die Debug-Datei nicht
-        // mehr mit identischer vehicleId (C1).
+        // Zuladung je Fahrt (Aktivitaets-Attribut "payload", siehe TripPayload):
+        // der Tracker liefert sie der QSim; der Router liest sie aus den Trip-Attributen.
+        bind(TripPayloadTracker.class).in(Singleton.class);
+        addEventHandlerBinding().to(TripPayloadTracker.class);
+        Provider<TripPayloadTracker> payloadTrackerProvider = binder().getProvider(TripPayloadTracker.class);
+
+        // QSim-Factory schreibt die Debug-CSV. Die Routing-Factory (injiziert in
+        // MpmEvNetworkRoutingProvider) ist physikalisch identisch, aber OHNE CSV
+        // -> Router-Schaetzrows kontaminieren die Debug-Datei nicht mehr mit
+        // identischer vehicleId (C1).
         // Benchmark-Schalter: -Dmpm.energyModel=constant bindet das einfache
         // Konstantverbrauchsmodell als Wall-Clock-Referenz (Discussion-Kap.)
         if ("constant".equals(System.getProperty("mpm.energyModel"))) {
-            DriveEnergyConsumption.Factory constantFactory = ev -> new BetDriveEnergyConsumption();
-            bind(DriveEnergyConsumption.Factory.class).toInstance(constantFactory);
-            bind(DriveEnergyConsumption.Factory.class)
-                    .annotatedWith(Names.named(ROUTING_FACTORY))
-                    .toInstance(constantFactory);
+            bind(DriveEnergyConsumption.Factory.class).toInstance(ev -> new BetDriveEnergyConsumption());
+            bind(RoutingConsumptionFactory.class).toInstance((ev, payloadKg) -> new BetDriveEnergyConsumption());
         } else {
-            bind(DriveEnergyConsumption.Factory.class)
-                    .toInstance(consumptionFactory(calib, debugCsvPath));
-            bind(DriveEnergyConsumption.Factory.class)
-                    .annotatedWith(Names.named(ROUTING_FACTORY))
-                    .toInstance(consumptionFactory(calib, null));
+            bind(DriveEnergyConsumption.Factory.class).toInstance(ev -> {
+                TripPayload.Lookup trips = payloadTrackerProvider.get();
+                return createConsumption(calib, ev, debugCsvPath, time -> trips.payloadAt(ev.getId(), time));
+            });
+            bind(RoutingConsumptionFactory.class).toInstance(
+                    (ev, payloadKg) -> createConsumption(calib, ev, null, time -> payloadKg));
         }
 
         bind(TemperatureService.class).toInstance(linkId -> 15);// XXX fixed temperature 15 oC
@@ -121,7 +132,8 @@ public final class MpmDischargingModule extends AbstractModule {
                 // v = min(freespeed, v_power_limited). MUSS in der QSim per
                 // Multibinder registriert werden — das fruehere Controler-Binding
                 // (bind(LinkSpeedCalculator.class)) kam dort nie an (C2).
-                this.addLinkSpeedCalculator().toInstance(new PowerLimitedLinkSpeedCalculator(calib));
+                this.addLinkSpeedCalculator().toInstance(new PowerLimitedLinkSpeedCalculator(calib,
+                        (vehicleId, time) -> payloadTrackerProvider.get().payloadAt(vehicleId, time)));
 
                 this.bind(DriveDischargingHandler.class).in(Singleton.class);
                 addMobsimScopeEventHandlerBinding().to(DriveDischargingHandler.class);
@@ -138,64 +150,84 @@ public final class MpmDischargingModule extends AbstractModule {
         });
     }
 
+    /** Zuladung [kg] zum Zeitpunkt des Linkeintritts; NaN = Zuladung des Fahrzeugtyps. */
+    @FunctionalInterface
+    interface PayloadSource {
+        double payloadAt(double linkEnterTime);
+    }
+
     /**
-     * Baut die Verbrauchs-Factory. debugCsvPath null = keine Debug-CSV und kein
-     * Vehicle-Logging (Routing-Variante); sonst identische Physik.
+     * Baut das Verbrauchsmodell eines Fahrzeugs. debugCsvPath null = keine Debug-CSV und kein
+     * Vehicle-Logging (Routing-Variante); sonst identische Physik. Die Zuladung kommt je Link
+     * aus tripPayload, ohne Angabe gilt die des Fahrzeugtyps.
      */
-    private static DriveEnergyConsumption.Factory consumptionFactory(
-            CalibrationParams calib, Path debugCsvPath) {
-        return ev -> {
-            // Fahrzeugspezifische Parameter aus Vehicle-Type-Attributen lesen
-            Vehicle vehicle = ev.getVehicleSpecification().getMatsimVehicle();
-            var attrs = vehicle.getType().getEngineInformation().getAttributes();
+    static DriveEnergyConsumption createConsumption(
+            CalibrationParams calib, ElectricVehicle ev, Path debugCsvPath, PayloadSource tripPayload) {
+        // Fahrzeugspezifische Parameter aus Vehicle-Type-Attributen lesen
+        Vehicle vehicle = ev.getVehicleSpecification().getMatsimVehicle();
+        var attrs = vehicle.getType().getEngineInformation().getAttributes();
 
-            double mass = attrOrDefault(attrs, "mass", 12_000.0);
-            double payload = attrOrDefault(attrs, "payload", 0.0);
-            // cdXA/rollingC: kalibrierter Wert hat Vorrang, sonst Fahrzeugwert aus vehicles.xml.
-            double cdXA = Double.isFinite(calib.cdXA)
-                    ? calib.cdXA : attrOrDefault(attrs, "cdXA", 5.5);  // Cd*A [m^2]
-            double rollingC = Double.isFinite(calib.rollingC)
-                    ? calib.rollingC : attrOrDefault(attrs, "rollingC", 0.01);
-            double maxMotorPowerW = attrOrDefault(attrs, "maxMotorPowerW", 400_000.0);
+        double mass = attrOrDefault(attrs, "mass", 12_000.0);
+        double payload = attrOrDefault(attrs, "payload", 0.0);
+        // cdXA/rollingC: kalibrierter Wert hat Vorrang, sonst Fahrzeugwert aus vehicles.xml.
+        double cdXA = Double.isFinite(calib.cdXA)
+                ? calib.cdXA : attrOrDefault(attrs, "cdXA", 5.5);  // Cd*A [m^2]
+        double rollingC = Double.isFinite(calib.rollingC)
+                ? calib.rollingC : attrOrDefault(attrs, "rollingC", 0.01);
+        double maxMotorPowerW = attrOrDefault(attrs, "maxMotorPowerW", 400_000.0);
 
-            // Lastabhaengiger Rollwiderstand (VECTO-Form, Default beta=1.0 = wie bisher);
-            // je Fahrzeug konstant -> einmalige Berechnung hier, Hot-Path unberuehrt.
-            double rollingCEff = MpmDynamicBetDriveEnergyConsumption.effectiveRollingC(
-                    rollingC, mass + payload, calib.rollingRefMassKg, calib.rollingLoadExponent);
-            logRollingSummaryOnce(calib, rollingC, mass, payload);
+        // Lastabhaengiger Rollwiderstand (VECTO-Form, Default beta=1.0 = wie bisher);
+        // aendert sich nur mit der Zuladung -> Neuberechnung nur beim Be-/Entladen.
+        double rollingCEff = MpmDynamicBetDriveEnergyConsumption.effectiveRollingC(
+                rollingC, mass + payload, calib.rollingRefMassKg, calib.rollingLoadExponent);
+        logRollingSummaryOnce(calib, rollingC, mass, payload);
 
-            // CdxA (m^2) -> aerodynamischer Kraftbeiwert: F_aero = fa * v^2
-            // fa = 0.5 * rho * CdxA; rho aus CalibrationParams (Default 1.225 = 15 C,
-            // 1013 hPa; VECTO-Deklarationsbedingung waere 1.188 bei +20 C, 100 kPa).
-            // Bewusst NICHT modelliert (in kalibriertem cdXA absorbiert): VECTOs
-            // Seitenwind-Korrektur (3 m/s in 4 m Hoehe, gleichverteilt) und die
-            // Temperaturabhaengigkeit des RRC (ISO-Deklaration bei 25 C).
-            double aeroFa = 0.5 * calib.airDensity * cdXA;
+        // CdxA (m^2) -> aerodynamischer Kraftbeiwert: F_aero = fa * v^2
+        // fa = 0.5 * rho * CdxA; rho aus CalibrationParams (Default 1.225 = 15 C,
+        // 1013 hPa; VECTO-Deklarationsbedingung waere 1.188 bei +20 C, 100 kPa).
+        // Bewusst NICHT modelliert (in kalibriertem cdXA absorbiert): VECTOs
+        // Seitenwind-Korrektur (3 m/s in 4 m Hoehe, gleichverteilt) und die
+        // Temperaturabhaengigkeit des RRC (ISO-Deklaration bei 25 C).
+        double aeroFa = 0.5 * calib.airDensity * cdXA;
 
-            // Max. Rekuperationsleistung: fahrzeugspezifische RatedPower * kalibrierter Anteil
-            double maxRecupPowerW = calib.maxRecupPowerFraction * maxMotorPowerW;
+        // Max. Rekuperationsleistung: fahrzeugspezifische RatedPower * kalibrierter Anteil
+        double maxRecupPowerW = calib.maxRecupPowerFraction * maxMotorPowerW;
 
-            // Fahrzeug-Hoechstgeschwindigkeit aus VehicleType (identisch zu QSim-Limit)
-            double vehicleMaxSpeedMs = vehicle.getType().getMaximumVelocity();
-            if (debugCsvPath != null) {
-                System.out.printf("[MpmDischargingModule] vehicleId=%s  vehicleTypeId=%s  maximumVelocity=%.4f m/s (%.2f km/h)%n",
-                        ev.getId(), vehicle.getType().getId(), vehicleMaxSpeedMs, vehicleMaxSpeedMs * 3.6);
-            }
+        // Fahrzeug-Hoechstgeschwindigkeit aus VehicleType (identisch zu QSim-Limit)
+        double vehicleMaxSpeedMs = vehicle.getType().getMaximumVelocity();
+        if (debugCsvPath != null) {
+            System.out.printf("[MpmDischargingModule] vehicleId=%s  vehicleTypeId=%s  maximumVelocity=%.4f m/s (%.2f km/h)%n",
+                    ev.getId(), vehicle.getType().getId(), vehicleMaxSpeedMs, vehicleMaxSpeedMs * 3.6);
+        }
 
-            MpmDynamicBetDriveEnergyConsumption base = new MpmDynamicBetDriveEnergyConsumption(
-                    mass, payload, calib.tractionEfficiency, rollingCEff, aeroFa,
-                    calib.inertiaC,
-                    calib.recupEfficiency, maxRecupPowerW, 0.15,
-                    maxMotorPowerW,
-                    vehicleMaxSpeedMs,
-                    debugCsvPath, ev.getId().toString()
-            );
-            // Rekuperation auf freien Batterie-Headroom klemmen: eine volle
-            // Batterie kann bergab nichts aufnehmen (Rest in die Reibbremse).
-            // Ohne Klemme wirft der EV-Contrib "Charge outside allowed range",
-            // sobald ein voll geladenes Fahrzeug rekuperiert.
-            return (link, travelTime, linkEnterTime) -> {
+        MpmDynamicBetDriveEnergyConsumption base = new MpmDynamicBetDriveEnergyConsumption(
+                mass, payload, calib.tractionEfficiency, rollingCEff, aeroFa,
+                calib.inertiaC,
+                calib.recupEfficiency, maxRecupPowerW, 0.15,
+                maxMotorPowerW,
+                vehicleMaxSpeedMs,
+                debugCsvPath, ev.getId().toString()
+        );
+        final double typePayload = payload;
+        return new DriveEnergyConsumption() {
+            private double currentPayload = typePayload;
+
+            @Override
+            public double calcEnergyConsumption(Link link, double travelTime, double linkEnterTime) {
+                // Zuladung der aktuellen Fahrt (Be-/Entladen zwischen Fahrten)
+                double tripPayloadKg = tripPayload.payloadAt(linkEnterTime);
+                double newPayload = Double.isNaN(tripPayloadKg) ? typePayload : tripPayloadKg;
+                if (newPayload != currentPayload) {
+                    base.setPayload(newPayload, MpmDynamicBetDriveEnergyConsumption.effectiveRollingC(
+                            rollingC, mass + newPayload, calib.rollingRefMassKg, calib.rollingLoadExponent));
+                    currentPayload = newPayload;
+                }
+
                 double energyJ = base.calcEnergyConsumption(link, travelTime, linkEnterTime);
+                // Rekuperation auf freien Batterie-Headroom klemmen: eine volle
+                // Batterie kann bergab nichts aufnehmen (Rest in die Reibbremse).
+                // Ohne Klemme wirft der EV-Contrib "Charge outside allowed range",
+                // sobald ein voll geladenes Fahrzeug rekuperiert.
                 if (energyJ < 0) {
                     double headroomJ = ev.getBattery().getCapacity() - ev.getBattery().getCharge();
                     if (-energyJ > headroomJ) {
@@ -203,7 +235,7 @@ public final class MpmDischargingModule extends AbstractModule {
                     }
                 }
                 return energyJ;
-            };
+            }
         };
     }
 
