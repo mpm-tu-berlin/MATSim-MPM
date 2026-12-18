@@ -121,7 +121,7 @@ public final class MpmDischargingModule extends AbstractModule {
                 // v = min(freespeed, v_power_limited). MUSS in der QSim per
                 // Multibinder registriert werden — das fruehere Controler-Binding
                 // (bind(LinkSpeedCalculator.class)) kam dort nie an (C2).
-                this.addLinkSpeedCalculator().toInstance(new PowerLimitedLinkSpeedCalculator(calib));
+                this.addLinkSpeedCalculator().toInstance(new PowerLimitedLinkSpeedCalculator(calib, getConfig().qsim().getTimeStepSize()));
 
                 this.bind(DriveDischargingHandler.class).in(Singleton.class);
                 addMobsimScopeEventHandlerBinding().to(DriveDischargingHandler.class);

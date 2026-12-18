@@ -43,7 +43,11 @@
 		<param name="endTime" value="384:00:00"/>
 		<param name="simStarttimeInterpretation" value="onlyUseStarttime"/>
 		<param name="numberOfThreads" value="8"/> <!-- Simulation, 16 waren nicht schneller -->
-		<param name="flowCapacityFactor" value="1.0" />
+		<!-- PassingQ: schnellere Lkw überholen langsamere, sonst (FIFO) bilden sich Kolonnen -->
+		<param name="linkDynamics" value="PassingQ"/>
+		<!-- 100: hebt den Mindestabstand der Linkkapazität (1,2 s bei 3000 Fz/h) auf, der Überholen verhindert.
+		     Stau aus dem Fahrzeugfluss entsteht damit nicht; Verkehrseinfluss kommt über speedFactor je Link. -->
+		<param name="flowCapacityFactor" value="100.0" />
 		<param name="storageCapacityFactor" value="1.0" />
 	</module>
 
