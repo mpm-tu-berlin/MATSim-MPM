@@ -43,6 +43,8 @@ Alle Koordinaten sind in EPSG:4839.
    ist in der Startvorlage erklärt. Im Netz heißt die OSM-Straßenklasse `type` und das Limit
    `allowed_speed` (in m/s, `none` als 130 km/h). Fehlt das Limit in OSM, steht dort ein Standardwert
    je Straßenklasse.
+   `python/network-generation/apply_truck_speeds.py` schreibt beide Werte aus einer Tempotabelle je
+   Straßenklasse und Limit in eine Kopie des Netzes.
 3. **Nachfrage:** eigene Pläne für den gesamten Lkw-Verkehr.
 4. **Lader:** Standorte, Leistung und Zahl der Ladepunkte. Der Router kennt nur die Typen `DC_fast` (45-min-Pause)
    und `DC_slow` (11-h-Ruhe). Beide müssen vorkommen, sonst bricht er ab. Jeder Standort steht deshalb zweimal in der Datei.
