@@ -39,8 +39,49 @@ public class PowerLimitedLinkSpeedCalculatorTest {
         type.getEngineInformation().getAttributes().putAttribute("maxMotorPowerW", 407_000.0);
         Vehicle vehicle = VehicleUtils.createVehicle(Id.createVehicleId("1"), type);
 
-        return new PowerLimitedLinkSpeedCalculator(CalibrationParams.defaults())
-                .getMaximumVelocity(new QVehicleImpl(vehicle), link, 0);
+        return new PowerLimitedLinkSpeedCalculator(CalibrationParams.defaults(), 1.0)
+                .drivingSpeed(new QVehicleImpl(vehicle), link, 0);
+    }
+
+    /** Fahrzeit in der QSim über gleich lange Links: floor(L / v / dt) + 1 Zeitschritte je Link. */
+    private static double qsimTravelTime(double vehicleMax, double linkLength, int links, double timeStepSize) {
+        Network network = NetworkUtils.createNetwork();
+        VehicleType type = VehicleUtils.createVehicleType(Id.create("bet", VehicleType.class));
+        type.setMaximumVelocity(vehicleMax);
+        var vehicle = new QVehicleImpl(VehicleUtils.createVehicle(Id.createVehicleId("1"), type));
+        var calculator = new PowerLimitedLinkSpeedCalculator(CalibrationParams.defaults(), timeStepSize);
+
+        double time = 0;
+        var from = NetworkUtils.createAndAddNode(network, Id.createNodeId(0), new Coord(0, 0, 100));
+        for (int i = 1; i <= links; i++) {
+            var to = NetworkUtils.createAndAddNode(network, Id.createNodeId(i), new Coord(i * linkLength, 0, 100));
+            Link link = NetworkUtils.createAndAddLink(network, Id.createLinkId(i), from, to, linkLength, 33.33, 3000, 2);
+            double speed = calculator.getMaximumVelocity(vehicle, link, time);
+            // ein zweiter Aufruf auf demselben Link darf nichts ändern
+            assertEquals(speed, calculator.getMaximumVelocity(vehicle, link, time + 3), 0.0);
+            time += (Math.floor(linkLength / speed / timeStepSize) + 1) * timeStepSize;
+            from = to;
+        }
+        return time;
+    }
+
+    @Test
+    public void roundingErrorDoesNotAccumulateOverLinks() {
+        for (double timeStepSize : new double[]{1.0, 0.5}) {
+            for (double kmh : new double[]{75, 81, 85, 89}) {
+                for (double linkLength : new double[]{200, 143, 60}) {
+                    double exact = 500 * linkLength / (kmh / 3.6);
+                    assertEquals(exact, qsimTravelTime(kmh / 3.6, linkLength, 500, timeStepSize), 0.5 * timeStepSize + 1e-6,
+                            kmh + " km/h, " + linkLength + " m, dt " + timeStepSize);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void veryShortLinksTakeAtLeastOneTimeStep() {
+        // 5 m bei 20 m/s wären 0,25 s; die QSim braucht mindestens einen Zeitschritt je Link
+        assertEquals(10.0, qsimTravelTime(20.0, 5, 10, 1.0), 1e-9);
     }
 
     @Test
