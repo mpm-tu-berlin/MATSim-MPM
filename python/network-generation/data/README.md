@@ -48,49 +48,50 @@ Run the scripts in order to regenerate all intermediate and output files:
 05_smooth_matsim_network.py
     → Germany_max_*_smoothened_*.xml.gz
 ```
-## Germany networks
+## Germany network
 
-**Standard: `germany_network_200m_V8_osm20260101_clean.xml.gz`** (maximum link length 200 m,
-OSM data as of 2026-01-01). Use this one unless you need another variant.
+**`germany_network_200m_V8_osm20260101_clean.xml.gz`** is the network for all new work:
+maximum link length 200 m, OSM data as of 2026-01-01, EPSG:4839, all nodes with z.
+554,910 nodes, 847,301 links, 114,190 km. Tested with MATSim (example scenario
+`scenarios/BETs/germany_1pct`, about 10,000 trucks, one iteration).
 
-| File (all EPSG:4839, all nodes with z) | Max. link length | OSM data | Nodes | Links | Length |
-|---|---|---|---|---|---|
-| **`germany_network_200m_V8_osm20260101_clean.xml.gz`** (standard) | 200 m | 2026-01-01 | 552,157 | 843,917 | 113,763 km |
-| `germany_network_250m_V8_osm20260101_clean.xml.gz` | 250 m | 2026-01-01 | 457,540 | 703,271 | 113,726 km |
-| `germany_network_200m_V8_clean.xml.gz` | 200 m | 2026-10-17 | 552,833 | 844,215 | 113,584 km |
-| `germany_network_250m_V8_clean.xml.gz` | 250 m | 2026-10-17 | 457,900 | 703,332 | 113,544 km |
-
-All four were tested with MATSim (example scenario `scenarios/BETs/germany_1pct`, about
-10,000 trucks, one iteration).
-
-**The files were replaced on 2026-12-18.** The versions from 2026-12-17 lacked about
-310 km of motorway next to the border (only 83 of 184 border crossings were included).
-All node and link IDs of the earlier files still exist, so scenarios built on them stay
-valid.
+**The file was replaced on 2026-12-18.** The version from 2026-12-17 lacked about 310 km
+of motorway next to the border (only 83 of 184 border crossings were included). All node
+and link IDs of the earlier file still exist, so scenarios built on it stay valid. The
+variants with 250 m links and with OSM data as of 2026-10-17 were removed, they were
+only built as a fallback.
 
 `_clean` means prepared for MATSim by `clean_network.py`. MATSim needs a network in which
 every node can be reached from every other node, otherwise routing aborts. The script
 
-1. adds a short turnaround link at each border crossing (53 links, attribute `type` =
-   `border_turnaround`, 30 km/h, mostly about 14 m long, at most 332 m). At the border
-   every carriageway ends: one only leads out, the other only starts there. Without the
-   turnaround both would be removed back to the last junction,
-2. adds the missing direction on two one-way pieces whose opposite direction runs on a
-   road class that is not part of the network (Passau, St 2125, and Garmisch-Partenkirchen,
-   B 23; attribute `added_link` = `reverse_direction`),
-3. removes everything that is still not connected (about 2,400 km, mostly ramps to roads
-   that are not part of the network).
+1. adds a short turnaround link where a dual carriageway ends, because one carriageway
+   only leads to that point and the other only starts there. Without the link both would
+   be removed back to the last junction. 30 km/h, mostly about 14 m long.
+   - at the national border: 53 links, attribute `type` = `border_turnaround`,
+   - inside Germany, where a motorway, trunk or primary road continues as a road class
+     that is not part of the network: 114 links, `type` = `road_end_turnaround`. Two ends
+     are connected automatically if they carry the same road number, run in opposite
+     directions and are at most 100 m apart (77 links). 37 more were set by hand and
+     checked one by one (list `ENDEN_VON_HAND` in `clean_network.py`), mostly roads that
+     end in ramps, for example the A 29 at Wilhelmshaven and the A 31 at Emden. A few of
+     them close a short gap in the direction of travel at a construction site (B 96a
+     Berlin, B 14 Backnang) and not a road end,
+2. adds the missing direction on four short one-way pieces whose opposite direction runs
+   on a road class that is not part of the network (Passau, St 2125; Garmisch-Partenkirchen,
+   B 23; Wolfratshausen, B 11; B 180n near Aschersleben; attribute `added_link` =
+   `reverse_direction`). Without them the road behind could be left but not entered,
+3. removes everything that is still not connected (about 1,960 km, mostly ramps to roads
+   and rest areas that are not part of the network). Chargers and rest areas therefore
+   have to be placed on the links of the main carriageway, one per direction.
 
 All border crossings of the raw network are included. Node heights are unchanged except
-for five border nodes on bridges (four in the networks with OSM data of 2026-10-17; A 60 Steinebrück, A 17 Breitenau, A 12 Frankfurt (Oder),
+for five border nodes on bridges (A 60 Steinebrück, A 17 Breitenau, A 12 Frankfurt (Oder),
 A 4 Görlitz, A 93 Kiefersfelden), where one carriageway carried the height of the valley
 floor (up to 79 m too low) and now has the height of the other carriageway.
 
-**Known limitation: roads that end inside Germany.** Where a motorway or trunk road
-continues as a road class that is not part of the network, its last kilometres are
-removed like the border stretches before. About 350 km of main carriageways are
-affected (67 km motorway, 185 km trunk, 102 km primary), for example the A 29 at
-Wilhelmshaven (about 11 km) and the A 31 at Emden (about 8 km).
+**Known limitation: missing road ends inside Germany.** About 13 km of main carriageways
+(1 km motorway, 4 km trunk, 9 km primary) are still removed, in short pieces of mostly
+less than 1 km for which no matching road end exists within 150 m.
 
 Between 11 and 16 % of the length lies on links above the maximum (up to 3.5 km),
 because straight OSM segments without intermediate points are not split. About 4 to
@@ -99,7 +100,7 @@ because straight OSM segments without intermediate points are not split. About 4
 
 **Known limitation: wrong heights on recently built motorways.** Where the terrain
 model is older than the road, the network follows the former terrain. Known locations
-(all four networks, centre as lat, lon):
+(centre as lat, lon):
 
 | Location | Centre | Affected stretch | Max. grade in the network |
 |---|---|---|---|
@@ -109,14 +110,14 @@ model is older than the road, the network follows the former terrain. Known loca
 | A 49, further south | 50.718, 9.051 and 50.771, 9.034 | about 3 and 5 km | 12 % |
 
 Energy consumption on these stretches is not reliable. In total, 214 motorway links
-(21 km of 26,166 km, standard network) are steeper than 8 %. 85 of them are at the
+(21 km of 26,166 km) are steeper than 8 %. 85 of them are at the
 locations above, the others are scattered over 78 places, mostly one or two links each,
 and have not been checked individually.
 
 Older scenarios use EPSG:25832: transform plans to EPSG:4839 and assign chargers to
 the new link IDs.
 
-Build (standard network, for 250 m set `--max-length 250`):
+Build:
 
 ```
 python 01_save_filtered_osm_locally.py --pbf data/germany-260101.osm.pbf \
@@ -128,11 +129,11 @@ python 04_build_matsim_network_from_local_osm_and_kdtree.py --area Germany \
     --detailed-gpkg data/germany_osm20260101_detailed_sorted_DF.gpkg \
     --output data/germany_network_200m_V8_osm20260101.xml.gz
 python clean_network.py data/germany_network_200m_V8_osm20260101.xml.gz \
-    --border-nodes data/germany_osm20260101_simplified_DF_border_nodes.csv
+    --border-nodes data/germany_osm20260101_simplified_DF_border_nodes.csv \
+    --simplified-gpkg data/germany_osm20260101_simplified_DF.gpkg
 ```
 
-The variants with OSM data as of 2026-10-17 were built the same way from
-`germany-latest.osm.pbf` (GPKGs `data/germany_V6_*`). Elevations come from the DTM
+Elevations come from the DTM
 Germany 20m v3b by Sonny. GPKGs, PBF files and raw networks are not tracked.
 
 Changes compared to V4:
