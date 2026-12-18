@@ -20,7 +20,7 @@ import org.matsim.utils.objectattributes.attributable.AttributesImpl;
 import org.matsim.vehicles.Vehicle;
 
 /** Zuladung je Fahrt: gilt ab dem Ende der Startaktivität, Stage-Aktivitäten zählen nicht. */
-public class TripPayloadTrackerTest {
+public class TripTrackerTest {
 
     private static final Id<Person> PERSON = Id.createPersonId("truck");
     private static final Id<Vehicle> VEHICLE = Id.createVehicleId("truck");
@@ -54,13 +54,13 @@ public class TripPayloadTrackerTest {
         return activity;
     }
 
-    private static void end(TripPayloadTracker tracker, double time, String type) {
+    private static void end(TripTracker tracker, double time, String type) {
         tracker.handleEvent(new ActivityEndEvent(time, PERSON, LINK, null, type, null));
     }
 
     @Test
     public void payloadFollowsTripsAcrossStageActivities() {
-        TripPayloadTracker tracker = new TripPayloadTracker(population());
+        TripTracker tracker = new TripTracker(population());
 
         end(tracker, 100, "depot");
         tracker.handleEvent(new PersonEntersVehicleEvent(100, PERSON, VEHICLE));
@@ -81,7 +81,7 @@ public class TripPayloadTrackerTest {
 
     @Test
     public void unknownVehicleAndMismatchFallBackToVehicleType() {
-        TripPayloadTracker tracker = new TripPayloadTracker(population());
+        TripTracker tracker = new TripTracker(population());
         assertTrue(Double.isNaN(tracker.payloadAt(VEHICLE, 100)));
 
         tracker.handleEvent(new PersonEntersVehicleEvent(0, PERSON, VEHICLE));
@@ -91,7 +91,7 @@ public class TripPayloadTrackerTest {
 
     @Test
     public void resetStartsNewIteration() {
-        TripPayloadTracker tracker = new TripPayloadTracker(population());
+        TripTracker tracker = new TripTracker(population());
         tracker.handleEvent(new PersonEntersVehicleEvent(100, PERSON, VEHICLE));
         end(tracker, 100, "depot");
         end(tracker, 2_000, "dealer");

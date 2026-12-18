@@ -48,13 +48,16 @@ This is **MATSim-MPM**: a MATSim extension for simulating **Battery Electric Tru
   - `MpmDynamicBetDriveEnergyConsumption` — full physics model (rolling resistance, aerodynamic drag, grade from z-coords, recuperation, mass=12t default). Precomputes power lookup tables.
   - `BetDriveEnergyConsumption` — simple fixed-rate model (1200 Wh/km)
   - `CalibrationParams` — loads `.properties` files for Optuna parameter optimization
-  - `TripPayload` / `TripPayloadTracker` — optional per-trip payload: activity attribute `payload` [kg] on the trip's origin activity (not the leg, MATSim drops leg attributes on rerouting; the router gets it as trip attributes). The tracker (event handler) records per vehicle from which time which payload applies; the QSim consumption and `PowerLimitedLinkSpeedCalculator` look it up by link enter time. Without the attribute, the vehicle type's `payload` applies.
+  - `TripPayload` / `TripTracker` — optional per-trip payload: activity attribute `payload` [kg] on the trip's origin activity (not the leg, MATSim drops leg attributes on rerouting; the router gets it as trip attributes). The tracker (event handler) records per vehicle from which time which payload applies and when it leaves traffic; the QSim consumption and `PowerLimitedLinkSpeedCalculator` look it up by link enter/exit time. Without the attribute, the vehicle type's `payload` applies.
+  - Stop-and-go: before every stop (leaving traffic: activity, charging/rest stop) the model brakes to 0 on the last link and recuperates (`stopsAtEnd`, `StopAwareDriveEnergyConsumption`); after a time gap between links it starts from standstill. The router passes `stopsAtEnd` for the last link of every (sub-)leg.
 
 - **`routing/`** — EV-aware routing with charging stop insertion. `MpmEvNetworkRoutingModule` is the central class and implements iterative sub-leg routing:
   1. **`calcRoute()`**: Two-pass penalty system (penalize congested chargers), then a loop that repeatedly calls `computeStops()` on the remaining route, takes the first stop, routes to it, updates state (energy, driving time, rest flag), and continues.
   2. **`computeStops()`**: Timing-first loop over 4.5h driving segments. Each segment produces timing/rest stops (alternating) and energy stops when SoC would drop below 20%. Stop types: `"Energy"`, `"Timing"` (45-min break), `"Rest"` (11-h overnight).
   - Key constants: `MAX_DRIVE_TIME_WITHOUT_BREAK=4.5h`, `MIN_SOC=0.2`, `MAX_FAST_SOC=0.9`, `CHARGER_SEARCH_BUFFER=10min`, `REST_AREA_GRACE=15min`, `PLANNING_CHARGER_POWER=720kW`.
-  - Agents starting at 100% SoC only charge at timing/rest stops if they can't reach the next stop; otherwise they just rest without occupying a charger.
+  - SoC carries over between trips: the router stores the planned arrival SoC as leg attribute `plannedArrivalSoc` on the last leg of each trip; the next trip starts planning from the latest such arrival before its departure (selected plan), else `initialSoc`.
+  - Charging durations use the bound `ChargingPower` (EV contrib default `min(plug_power, 1C)`), also for the `PLANNING_CHARGER` in `computeStops()`.
+  - Agents starting a trip at 100% SoC only charge at timing/rest stops if they can't reach the next stop; otherwise they just rest without occupying a charger.
   - `MpmEvNetworkRoutingProvider` — factory/provider for the routing module
   - `RestAreaSpecification`, `RestAreaReader` — highway Rastplätze loaded from XML via `MpmRoutingConfigGroup` (`restAreasFile` param), used for non-charging rest stops via `StraightLineKnnFinder`
 

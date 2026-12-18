@@ -18,6 +18,7 @@ import org.matsim.contrib.ev.fleet.ElectricVehicleSpecification;
 import org.matsim.vehicles.Vehicle;
 import org.matsim.api.core.v01.population.PopulationFactory;
 import org.matsim.contrib.ev.EvConfigGroup;
+import org.matsim.contrib.ev.charging.ChargingPower;
 import org.matsim.core.config.ConfigGroup;
 import org.matsim.contrib.ev.discharging.AuxEnergyConsumption;
 import org.matsim.contrib.ev.fleet.ElectricFleetSpecification;
@@ -86,6 +87,10 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
 
     @Inject
     private AuxEnergyConsumption.Factory auxConsumptionFactory;
+
+    // Ladeleistung des Fahrzeugs am Lader (EV-Contrib: min(plug_power, 1C)), fuer die Ladedauern
+    @Inject
+    private ChargingPower.Factory chargingPowerFactory;
 
     @Inject
     private ChargerWaitingTimeTracker chargerWaitingTimeTracker;
@@ -241,7 +246,7 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
             return new MpmEvNetworkRoutingModule(mode, filteredNetwork,
                     DefaultRoutingModules.createPureNetworkRouter(mode, populationFactory, filteredNetwork, routeAlgo),
                     electricFleetSpecification, chargingInfrastructureSpecification, travelTime,
-                    routingConsumptionFactory, auxConsumptionFactory, EvConfigGroup.get(config),
+                    routingConsumptionFactory, auxConsumptionFactory, chargingPowerFactory, EvConfigGroup.get(config),
                     chargerWaitingTimeTracker, restAreas,
                     routeDetourTracker);
         }

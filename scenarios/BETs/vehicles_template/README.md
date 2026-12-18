@@ -57,6 +57,12 @@ aus Linklänge und physikalisch erreichbarer Geschwindigkeit.
   eine Sekunde bereits 11 % aus. Dieser Fehler gelangt so nicht in den Verbrauch, und 1-s-Zeitschritte
   reichen auch bei kurzen Links aus.
 - **Grenze:** Stau in der QSim verlängert die Reisezeit, ändert aber den Verbrauch nicht.
+- **Halt und Anfahren:** Vor jedem Halt (Aktivität, Lade- oder Ruhestopp) bremst der Lkw auf dem letzten Link auf 0
+  und rekuperiert die Bremsenergie. Danach fährt er aus dem Stand an. Bei 40 t und 85 km/h kostet ein Halt
+  netto rund 1,5 kWh.
+- **Ladestand über mehrere Fahrten:** Der Router plant jede Fahrt mit dem geplanten Ladestand bei Ankunft der
+  vorigen Fahrt (Leg-Attribut `plannedArrivalSoc` in den Output-Plänen), nicht mit `initialSoc`. Laden an
+  Hauptaktivitäten (z. B. über Nacht im Depot) ist nicht modelliert.
 
 ## Geschwindigkeiten im Netz
 
@@ -93,4 +99,4 @@ Detaillierte Ladekurven folgen später.
 - **Verbrauch eher zu hoch:** Das Modell ist auf VECTO-Deklarationswerte kalibriert. Im Vergleich mit realen
   Messfahrten lag der Verbrauch deutlich zu hoch. Reichweiten fallen also eher zu kurz aus, der Ladebedarf eher zu hoch.
 - **Ladeleistung auf 1C begrenzt:** Ein Lkw lädt höchstens mit seiner Kapazität in kW, bei 279 kWh also mit
-  279 kW. Der Router plant trotzdem mit `plug_power`, die geplanten Ladestopps sind dann zu kurz.
+  279 kW. Der Router plant die Ladedauer mit dieser Leistung, `min(plug_power, 1C)`.

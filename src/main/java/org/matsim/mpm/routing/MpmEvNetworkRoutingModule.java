@@ -24,18 +24,20 @@ import org.matsim.api.core.v01.network.Network;
 import org.matsim.api.core.v01.population.Activity;
 import org.matsim.api.core.v01.population.Leg;
 import org.matsim.api.core.v01.population.Person;
+import org.matsim.api.core.v01.population.Plan;
 import org.matsim.api.core.v01.population.PlanElement;
 import org.matsim.contrib.common.util.StraightLineKnnFinder;
 import org.matsim.contrib.ev.EvConfigGroup;
+import org.matsim.contrib.ev.charging.ChargingPower;
 import org.matsim.contrib.ev.charging.VehicleChargingHandler;
 import org.matsim.contrib.ev.discharging.AuxEnergyConsumption;
-import org.matsim.contrib.ev.discharging.DriveEnergyConsumption;
 import org.matsim.contrib.ev.fleet.ElectricFleetSpecification;
 import org.matsim.contrib.ev.fleet.ElectricFleetUtils;
 import org.matsim.contrib.ev.fleet.ElectricVehicle;
 import org.matsim.contrib.ev.fleet.ElectricVehicleSpecification;
 import org.matsim.contrib.ev.infrastructure.ChargerSpecification;
 import org.matsim.contrib.ev.infrastructure.ChargingInfrastructureSpecification;
+import org.matsim.contrib.ev.infrastructure.ImmutableChargerSpecification;
 import org.matsim.core.gbl.Gbl;
 import org.matsim.core.gbl.MatsimRandom;
 import org.matsim.core.network.NetworkUtils;
@@ -50,6 +52,7 @@ import org.matsim.core.router.util.LeastCostPathCalculator;
 import org.matsim.core.router.util.TravelTime;
 import org.matsim.mpm.LinkSpeedFactor;
 import org.matsim.mpm.discharging.MpmDischargingModule.RoutingConsumptionFactory;
+import org.matsim.mpm.discharging.StopAwareDriveEnergyConsumption;
 import org.matsim.mpm.discharging.TripPayload;
 import org.matsim.facilities.Facility;
 import org.matsim.vehicles.Vehicle;
@@ -87,6 +90,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     private final TravelTime travelTime;
     private final RoutingConsumptionFactory routingConsumptionFactory;
     private final AuxEnergyConsumption.Factory auxConsumptionFactory;
+    private final ChargingPower.Factory chargingPowerFactory;
     private final String stageActivityModePrefix;
     private final String vehicleSuffix;
     private final EvConfigGroup evConfigGroup;
@@ -99,9 +103,20 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     private static final double BREAK_DURATION = 45 * 60; // in seconds
     private static final double REST_DURATION = 11 * 60 * 60; // in seconds
     private static final double CHARGING_OVERHEAD = 5 * 60; // seconds for plug/unplug/payment
-    /** Planning-only estimate used in {@code computeStops()} to approximate SoC after a timing break.
-     *  The actual charger power is read from {@link ChargerSpecification#getPlugPower()} in {@code calcRoute()}. */
+    /** Planning-only charger used in {@code computeStops()} to approximate SoC after a timing break,
+     *  limited by the vehicle's charging power like a real charger (see {@link #chargingPower}).
+     *  The selected charger's power is used in {@code calcRoute()}. */
     private static final double PLANNING_CHARGER_POWER = 720_000; // W
+    private static final ChargerSpecification PLANNING_CHARGER = ImmutableChargerSpecification.newBuilder()
+            .id(Id.create("planning", org.matsim.contrib.ev.infrastructure.Charger.class))
+            .linkId(Id.createLinkId("planning"))
+            .chargerType("DC_fast")
+            .plugPower(PLANNING_CHARGER_POWER)
+            .plugCount(1)
+            .build();
+    /** Leg-Attribut am letzten Leg jeder Fahrt: geplanter SoC [0..1] bei Ankunft. Die naechste
+     *  Fahrt desselben Plans startet die Planung mit diesem Ladestand statt mit initialSoc. */
+    public static final String PLANNED_ARRIVAL_SOC_ATTR = "plannedArrivalSoc";
     private static final double CHARGER_SEARCH_BUFFER = 10 * 60; // in seconds, additional time buffer to consider for charger search to not exceed 4,5h driving limit
     private static final double REST_AREA_GRACE = 15 * 60; // in seconds, grace period past 4.5h limit to still accept a rest area (Rastplatz)
     private static final double CHARGER_SELECTION_MAX_DETOUR = 10_000.0; // 10 km in meters — max allowed detour for charger candidate selection
@@ -156,7 +171,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                               ElectricFleetSpecification electricFleet,
                               ChargingInfrastructureSpecification chargingInfrastructureSpecification, TravelTime travelTime,
                               RoutingConsumptionFactory routingConsumptionFactory, AuxEnergyConsumption.Factory auxConsumptionFactory,
-                              EvConfigGroup evConfigGroup, ChargerWaitingTimeTracker waitingTimeTracker,
+                              ChargingPower.Factory chargingPowerFactory, EvConfigGroup evConfigGroup, ChargerWaitingTimeTracker waitingTimeTracker,
                               List<RestAreaSpecification> restAreas,
                               RouteDetourTracker routeDetourTracker) {
         this.travelTime = travelTime;
@@ -168,6 +183,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         this.chargingInfrastructureSpecification = chargingInfrastructureSpecification;
         this.routingConsumptionFactory = routingConsumptionFactory;
         this.auxConsumptionFactory = auxConsumptionFactory;
+        this.chargingPowerFactory = chargingPowerFactory;
         stageActivityModePrefix = mode + VehicleChargingHandler.CHARGING_IDENTIFIER;
         this.evConfigGroup = evConfigGroup;
         this.waitingTimeTracker = waitingTimeTracker;
@@ -196,13 +212,16 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
             ElectricVehicleSpecification ev = electricFleet.getVehicleSpecifications().get(evId);
             // Zuladung dieser Fahrt [kg] aus der Startaktivitaet (Trip-Attribute); NaN = Fahrzeugtyp
             final double payload = TripPayload.of(request.getAttributes());
+            // Ladestand zu Beginn dieser Fahrt: geplante Ankunft der vorigen Fahrt, sonst initialSoc
+            final double startEnergy = plannedStartEnergy(person, departureTime, ev);
 
-            StopPlan stopPlan = computeStops(basicLeg, ev, payload, ev.getInitialCharge(), false, 0.0);
+            StopPlan stopPlan = computeStops(basicLeg, ev, payload, startEnergy, false, 0.0);
             if (stopPlan.isEmpty()) {
+                setPlannedArrivalSoc(basicLeg, ev, startEnergy - stopPlan.totalTripConsumption);
                 return basicRoute;
             }
 
-            boolean starts100 = ev.getInitialSoc() >= 1.0 - 1e-9;
+            boolean starts100 = startEnergy >= ev.getBatteryCapacity() * (1.0 - 1e-9);
 
             //////////////////////////////////////////////////////////////////////////////////////////////
             // Iterative sub-leg routing: after each stop, recompute the remaining route from the
@@ -210,7 +229,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
             List<PlanElement> stagedRoute = new ArrayList<>();
             Facility lastFrom = fromFacility;
             double lastArrivaltime = departureTime;
-            double currentEnergy = ev.getInitialCharge();
+            double currentEnergy = startEnergy;
             boolean nextIsRest = false;
             double timeInCurrentSegment = 0.0; // accumulated driving time since last timing/rest stop
 
@@ -234,6 +253,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
 
                 if (plan.isEmpty()) {
                     stagedRoute.addAll(remainingBasicRoute); // final direct leg — no more stops needed
+                    setPlannedArrivalSoc(remainingBasicLeg, ev, currentEnergy - plan.totalTripConsumption);
                     break;
                 }
 
@@ -391,7 +411,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                     }
                     double subLegTime = (subLeg != null) ? subLeg.getTravelTime().seconds() : 0.0;
 
-                    double chargerPower = selectedCharger.getPlugPower();
+                    double chargerPower = chargingPower(ev, selectedCharger); // min(plug_power, Fahrzeug)
                     Link selectedChargerLink = network.getLinks().get(selectedCharger.getLinkId());
                     Facility nextFacility = new LinkWrapperFacility(selectedChargerLink);
                     boolean isFastCharger = "DC_fast".equals(selectedCharger.getChargerType());
@@ -780,10 +800,10 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                 currentEnergy = ev.getBatteryCapacity();
             } else {
                 // After a 45-min break: charge up from energyAtStop.
-                // Use PLANNING_CHARGER_POWER here — computeStops() is a geometric planning pass
+                // Use PLANNING_CHARGER here — computeStops() is a geometric planning pass
                 // and does not know which charger will actually be selected in calcRoute().
                 currentEnergy = Math.min(
-                        energyAtStop + (BREAK_DURATION - CHARGING_OVERHEAD) * PLANNING_CHARGER_POWER,
+                        energyAtStop + (BREAK_DURATION - CHARGING_OVERHEAD) * chargingPower(ev, PLANNING_CHARGER),
                         ev.getBatteryCapacity() * MAX_FAST_SOC);
             }
 
@@ -836,24 +856,74 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         NetworkRoute route = (NetworkRoute)basicLeg.getRoute();
         List<Link> links = NetworkUtils.getLinks(network, route.getLinkIds());
         ElectricVehicle pseudoVehicle = ElectricFleetUtils.create(ev,
-                v -> routingConsumptionFactory.create(v, payload), auxConsumptionFactory,
-                v -> charger -> {
-                    throw new UnsupportedOperationException();
-                } );
-        DriveEnergyConsumption driveEnergyConsumption = pseudoVehicle.getDriveEnergyConsumption();
+                v -> routingConsumptionFactory.create(v, payload), auxConsumptionFactory, chargingPowerFactory);
+        StopAwareDriveEnergyConsumption driveEnergyConsumption =
+                (StopAwareDriveEnergyConsumption) pseudoVehicle.getDriveEnergyConsumption();
         AuxEnergyConsumption auxEnergyConsumption = pseudoVehicle.getAuxEnergyConsumption();
         double linkEnterTime = basicLeg.getDepartureTime().seconds();
-        for (Link l : links) {
+        for (int i = 0; i < links.size(); i++) {
+            Link l = links.get(i);
             //double travelT = travelTime.getLinkTravelTime(l, basicLeg.getDepartureTime().seconds(), null, null);
             double travelT = l.getLength() / (Math.min(maxVehicleSpeed(ev), l.getFreespeed()) * LinkSpeedFactor.of(l));
+            // Jede (Teil-)Fahrt endet mit einem Halt (Ziel, Lade- oder Ruhestopp): auf dem
+            // letzten Link bremst das Fahrzeug auf 0, wie in der QSim.
+            boolean stopsAtEnd = i == links.size() - 1;
 
-            double consumption = driveEnergyConsumption.calcEnergyConsumption(l, travelT, linkEnterTime)
+            double consumption = driveEnergyConsumption.calcEnergyConsumption(l, travelT, linkEnterTime, stopsAtEnd)
                     + auxEnergyConsumption.calcEnergyConsumption(basicLeg.getDepartureTime().seconds(), travelT, l.getId());
             // to accomodate for ERS, where energy charge is directly implemented in the consumption model
             consumptions.put(l, consumption);
             linkEnterTime += travelT;
         }
         return consumptions;
+    }
+
+    /**
+     * Leistung [W], mit der das Fahrzeug am Lader laedt: das gebundene {@link ChargingPower}-Modell
+     * der EV-Contrib (Standard: min(plug_power, 1C)), identisch zum Laden in der QSim.
+     */
+    private double chargingPower(ElectricVehicleSpecification ev, ChargerSpecification charger) {
+        ElectricVehicle pseudoVehicle = ElectricFleetUtils.create(ev,
+                v -> (link, travelTime, linkEnterTime) -> 0.0,
+                v -> (beginTime, duration, linkId) -> 0.0,
+                chargingPowerFactory);
+        return pseudoVehicle.getChargingPower().calcChargingPower(charger);
+    }
+
+    /**
+     * Geplanter Ladestand [J] zu Beginn einer Fahrt: der geplante Ankunfts-SoC
+     * ({@value #PLANNED_ARRIVAL_SOC_ATTR}) der vorigen Fahrt im ausgewaehlten Plan, also des
+     * gerouteten Legs, das als letztes vor der Abfahrt ankommt. Ohne ein solches Leg (erste Fahrt)
+     * gilt der Start-Ladestand des Fahrzeugs.
+     *
+     * Der PlanRouter routet die Fahrten eines Plans in Reihenfolge: die vorige Fahrt traegt schon
+     * ihren neuen Ankunfts-SoC, spaetere Fahrten kommen erst nach dieser Abfahrt an. Ueber die
+     * Startaktivitaet laesst sich die Fahrt nicht finden, weil MATSim fuer Aktivitaeten ohne
+     * Attribute bei jedem Aufruf ein neues Attributes-Objekt liefert.
+     */
+    private static double plannedStartEnergy(Person person, double departureTime,
+                                             ElectricVehicleSpecification ev) {
+        Plan plan = person == null ? null : person.getSelectedPlan();
+        if (plan == null) return ev.getInitialCharge();
+        double latestArrival = Double.NEGATIVE_INFINITY;
+        double soc = Double.NaN;
+        for (PlanElement element : plan.getPlanElements()) {
+            if (element instanceof Leg leg
+                    && leg.getAttributes().getAttribute(PLANNED_ARRIVAL_SOC_ATTR) instanceof Number arrivalSoc
+                    && leg.getDepartureTime().isDefined() && leg.getTravelTime().isDefined()) {
+                double arrival = leg.getDepartureTime().seconds() + leg.getTravelTime().seconds();
+                if (arrival <= departureTime + 1e-6 && arrival > latestArrival) {
+                    latestArrival = arrival;
+                    soc = arrivalSoc.doubleValue();
+                }
+            }
+        }
+        return Double.isNaN(soc) ? ev.getInitialCharge() : soc * ev.getBatteryCapacity();
+    }
+
+    private static void setPlannedArrivalSoc(Leg lastLeg, ElectricVehicleSpecification ev, double arrivalEnergy) {
+        double soc = Math.max(0.0, Math.min(arrivalEnergy, ev.getBatteryCapacity())) / ev.getBatteryCapacity();
+        lastLeg.getAttributes().putAttribute(PLANNED_ARRIVAL_SOC_ATTR, soc);
     }
 
     /** Höchstgeschwindigkeit des Fahrzeugs [m/s], identisch zur Begrenzung in der QSim. */

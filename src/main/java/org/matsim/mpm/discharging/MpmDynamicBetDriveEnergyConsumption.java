@@ -29,12 +29,19 @@ import java.util.Objects;
  * Bei Verzoegerung wird v_exit = v_target gesetzt (Reibungsbremse immer moeglich).
  * Nicht rekuperable Bremsenergie (> maxRecupPower) geht an die Reibungsbremse.
  *
+ * Halt und Anfahren: Haelt das Fahrzeug am Ende eines Links an (stopsAtEnd, z. B. vor
+ * einer Aktivitaet oder einem Ladestopp), bremst es auf diesem Link auf 0; die
+ * Bremsenergie wird rekuperiert. Liegt zwischen zwei Links eine zeitliche Luecke
+ * (das Fahrzeug stand), faehrt es auf dem naechsten Link aus dem Stand an.
+ *
  * Alle Werte in SI-Einheiten.
  */
 public final class MpmDynamicBetDriveEnergyConsumption implements DriveEnergyConsumption {
 
     private static final double G = 9.81;           // [m/s^2]
     private static final double MIN_SPEED = 0.1;    // [m/s] – Untergrenze zur Vermeidung von Division durch 0
+    /** Mindestabstand [s] zwischen Linkende und naechstem Linkeintritt, ab dem ein Halt angenommen wird. */
+    private static final double STANDSTILL_GAP = 1e-3;
 
     // Fahrzeugparameter
     private final double mass;             // Leermasse [kg]
@@ -59,6 +66,8 @@ public final class MpmDynamicBetDriveEnergyConsumption implements DriveEnergyCon
 
     // Zustand: physikalisch erreichte Geschwindigkeit am Ende des letzten Links
     private double vPrev = 0.0;
+    // Zustand: Zeitpunkt, zu dem der letzte Link verlassen wurde (NaN = noch kein Link)
+    private double prevLinkExitTime = Double.NaN;
 
     // Debug-Ausgabe (debugCsvPath null = deaktiviert, lazy geoeffnet)
     private final Path debugCsvPath;
@@ -117,8 +126,23 @@ public final class MpmDynamicBetDriveEnergyConsumption implements DriveEnergyCon
 
     @Override
     public double calcEnergyConsumption(Link link, double travelTime, double linkEnterTime) {
+        return calcEnergyConsumption(link, travelTime, linkEnterTime, false);
+    }
+
+    /**
+     * @param stopsAtEnd true, wenn das Fahrzeug am Ende dieses Links anhaelt; es bremst dann
+     *                   auf diesem Link auf 0 und rekuperiert die Bremsenergie
+     * @return Batterieenergie [J]; negativ = Rekuperation
+     */
+    public double calcEnergyConsumption(Link link, double travelTime, double linkEnterTime, boolean stopsAtEnd) {
         Objects.requireNonNull(link, "link must not be null");
         if (travelTime <= 0) return 0.0;
+
+        // Halt seit dem letzten Link (Aktivitaet, Ladestopp): Anfahren aus dem Stand
+        if (linkEnterTime > prevLinkExitTime + STANDSTILL_GAP) {
+            vPrev = 0.0;
+        }
+        prevLinkExitTime = linkEnterTime + travelTime;
 
         double L = link.getLength();
         double grade = computeGrade(link);
@@ -150,7 +174,10 @@ public final class MpmDynamicBetDriveEnergyConsumption implements DriveEnergyCon
 
         // --- 2) Austrittsgeschwindigkeit ---
         double vExit;
-        if (vTarget >= v0) {
+        if (stopsAtEnd) {
+            // Halt am Linkende: Bremsen auf 0, kinetische Energie wird rekuperiert (Schritt 5)
+            vExit = 0.0;
+        } else if (vTarget >= v0) {
             // Beschleunigung: v_exit durch verfuegbare Motorleistung begrenzt.
             // Leistungsanteil fuer Kinetik = Maximalleistung minus Widerstandsleistung.
             // Widerstand bei mittlerer Beschleunigungsgeschwindigkeit auswerten:

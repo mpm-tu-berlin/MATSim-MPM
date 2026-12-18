@@ -85,8 +85,14 @@ def trip_end_ke_corrections_kwh(output_dir: Path, mission: str,
                                 boundary: str | None = None) -> dict[str, float]:
     """Trip-End-KE-Korrektur [kWh] pro Fahrzeug (Vergleichsseite, siehe config).
 
-    Das Modell endet bei vEnd > 0 und bremst nie. Bewertung nach Randbedingung
-    der Referenz:
+    Seit der Halt-Modellierung (MpmDynamicBetDriveEnergyConsumption, stopsAtEnd)
+    bremst das Modell auf dem Ankunftslink selbst auf 0 und rekuperiert; dann ist
+    vEnd = 0 und die Korrektur entfaellt automatisch. vEnd > 0 bleibt nur, wenn die
+    EV-Contrib den Ankunftslink nicht mehr bucht (letzte Ankunft der Simulation).
+    Fuer "rolling" ist die Modell-Bremsgutschrift NICHT storniert: vor Nutzung
+    dieser Randbedingung anpassen.
+
+    Bewertung nach Randbedingung der Referenz:
       "stop"    (VECTO-Zyklen, enden im Stillstand): dem Modell fehlt die
                 Rekuperation der End-Bremsung -> Gutschrift * recupEfficiency.
       "rolling" (Realfahrt-Fenster, enden rollend): Storno der gebuchten

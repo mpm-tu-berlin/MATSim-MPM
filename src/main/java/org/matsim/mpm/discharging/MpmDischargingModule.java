@@ -44,12 +44,13 @@ public final class MpmDischargingModule extends AbstractModule {
 
     /**
      * Verbrauchsmodell fuer die Schaetzung im EV-Router: physikalisch identisch zur QSim, aber ohne
-     * Debug-CSV (C1) und mit der Zuladung der geplanten Fahrt statt der aus der QSim.
+     * Debug-CSV (C1), mit der Zuladung der geplanten Fahrt statt der aus der QSim und mit Halten,
+     * die der Router selbst angibt (letzter Link jeder Teilfahrt).
      */
     @FunctionalInterface
     public interface RoutingConsumptionFactory {
         /** @param payloadKg Zuladung der Fahrt [kg]; NaN = Zuladung des Fahrzeugtyps */
-        DriveEnergyConsumption create(ElectricVehicle ev, double payloadKg);
+        StopAwareDriveEnergyConsumption create(ElectricVehicle ev, double payloadKg);
     }
 
     @Override
@@ -66,11 +67,12 @@ public final class MpmDischargingModule extends AbstractModule {
         Path debugCsvPath = "off".equals(System.getProperty("mpm.resistanceDebugCsv"))
                 ? null : Path.of(outputDir).resolve("resistance_debug.csv");
 
-        // Zuladung je Fahrt (Aktivitaets-Attribut "payload", siehe TripPayload):
-        // der Tracker liefert sie der QSim; der Router liest sie aus den Trip-Attributen.
-        bind(TripPayloadTracker.class).in(Singleton.class);
-        addEventHandlerBinding().to(TripPayloadTracker.class);
-        Provider<TripPayloadTracker> payloadTrackerProvider = binder().getProvider(TripPayloadTracker.class);
+        // Zuladung je Fahrt (Aktivitaets-Attribut "payload", siehe TripPayload) und Halte:
+        // der Tracker liefert beides der QSim; der Router liest die Zuladung aus den
+        // Trip-Attributen und kennt die Halte aus der eigenen Planung.
+        bind(TripTracker.class).in(Singleton.class);
+        addEventHandlerBinding().to(TripTracker.class);
+        Provider<TripTracker> tripTrackerProvider = binder().getProvider(TripTracker.class);
 
         // QSim-Factory schreibt die Debug-CSV. Die Routing-Factory (injiziert in
         // MpmEvNetworkRoutingProvider) ist physikalisch identisch, aber OHNE CSV
@@ -80,14 +82,17 @@ public final class MpmDischargingModule extends AbstractModule {
         // Konstantverbrauchsmodell als Wall-Clock-Referenz (Discussion-Kap.)
         if ("constant".equals(System.getProperty("mpm.energyModel"))) {
             bind(DriveEnergyConsumption.Factory.class).toInstance(ev -> new BetDriveEnergyConsumption());
-            bind(RoutingConsumptionFactory.class).toInstance((ev, payloadKg) -> new BetDriveEnergyConsumption());
+            bind(RoutingConsumptionFactory.class).toInstance((ev, payloadKg) ->
+                    StopAwareDriveEnergyConsumption.ignoringStops(new BetDriveEnergyConsumption()));
         } else {
             bind(DriveEnergyConsumption.Factory.class).toInstance(ev -> {
-                TripPayload.Lookup trips = payloadTrackerProvider.get();
-                return createConsumption(calib, ev, debugCsvPath, time -> trips.payloadAt(ev.getId(), time));
+                TripTracker trips = tripTrackerProvider.get();
+                return createConsumption(calib, ev, debugCsvPath,
+                        time -> trips.payloadAt(ev.getId(), time),
+                        time -> trips.leavesTrafficAt(ev.getId(), time));
             });
-            bind(RoutingConsumptionFactory.class).toInstance(
-                    (ev, payloadKg) -> createConsumption(calib, ev, null, time -> payloadKg));
+            bind(RoutingConsumptionFactory.class).toInstance((ev, payloadKg) ->
+                    createConsumption(calib, ev, null, time -> payloadKg, StopSource.NONE));
         }
 
         bind(TemperatureService.class).toInstance(linkId -> 15);// XXX fixed temperature 15 oC
@@ -133,7 +138,7 @@ public final class MpmDischargingModule extends AbstractModule {
                 // Multibinder registriert werden — das fruehere Controler-Binding
                 // (bind(LinkSpeedCalculator.class)) kam dort nie an (C2).
                 this.addLinkSpeedCalculator().toInstance(new PowerLimitedLinkSpeedCalculator(calib,
-                        (vehicleId, time) -> payloadTrackerProvider.get().payloadAt(vehicleId, time)));
+                        (vehicleId, time) -> tripTrackerProvider.get().payloadAt(vehicleId, time)));
 
                 this.bind(DriveDischargingHandler.class).in(Singleton.class);
                 addMobsimScopeEventHandlerBinding().to(DriveDischargingHandler.class);
@@ -156,13 +161,22 @@ public final class MpmDischargingModule extends AbstractModule {
         double payloadAt(double linkEnterTime);
     }
 
+    /** true, wenn das Fahrzeug zum Zeitpunkt linkExitTime am Linkende anhaelt. */
+    @FunctionalInterface
+    interface StopSource {
+        StopSource NONE = linkExitTime -> false;
+
+        boolean stopsAt(double linkExitTime);
+    }
+
     /**
      * Baut das Verbrauchsmodell eines Fahrzeugs. debugCsvPath null = keine Debug-CSV und kein
      * Vehicle-Logging (Routing-Variante); sonst identische Physik. Die Zuladung kommt je Link
-     * aus tripPayload, ohne Angabe gilt die des Fahrzeugtyps.
+     * aus tripPayload, ohne Angabe gilt die des Fahrzeugtyps. Halte am Linkende kommen bei der
+     * Variante ohne stopsAtEnd-Argument (QSim) aus stopSource.
      */
-    static DriveEnergyConsumption createConsumption(
-            CalibrationParams calib, ElectricVehicle ev, Path debugCsvPath, PayloadSource tripPayload) {
+    static StopAwareDriveEnergyConsumption createConsumption(CalibrationParams calib, ElectricVehicle ev,
+            Path debugCsvPath, PayloadSource tripPayload, StopSource stopSource) {
         // Fahrzeugspezifische Parameter aus Vehicle-Type-Attributen lesen
         Vehicle vehicle = ev.getVehicleSpecification().getMatsimVehicle();
         var attrs = vehicle.getType().getEngineInformation().getAttributes();
@@ -209,11 +223,19 @@ public final class MpmDischargingModule extends AbstractModule {
                 debugCsvPath, ev.getId().toString()
         );
         final double typePayload = payload;
-        return new DriveEnergyConsumption() {
+        return new StopAwareDriveEnergyConsumption() {
             private double currentPayload = typePayload;
 
+            /** QSim: ob das Fahrzeug am Linkende anhaelt, liefert stopSource. */
             @Override
             public double calcEnergyConsumption(Link link, double travelTime, double linkEnterTime) {
+                return calcEnergyConsumption(link, travelTime, linkEnterTime,
+                        stopSource.stopsAt(linkEnterTime + travelTime));
+            }
+
+            @Override
+            public double calcEnergyConsumption(Link link, double travelTime, double linkEnterTime,
+                                                boolean stopsAtEnd) {
                 // Zuladung der aktuellen Fahrt (Be-/Entladen zwischen Fahrten)
                 double tripPayloadKg = tripPayload.payloadAt(linkEnterTime);
                 double newPayload = Double.isNaN(tripPayloadKg) ? typePayload : tripPayloadKg;
@@ -223,7 +245,7 @@ public final class MpmDischargingModule extends AbstractModule {
                     currentPayload = newPayload;
                 }
 
-                double energyJ = base.calcEnergyConsumption(link, travelTime, linkEnterTime);
+                double energyJ = base.calcEnergyConsumption(link, travelTime, linkEnterTime, stopsAtEnd);
                 // Rekuperation auf freien Batterie-Headroom klemmen: eine volle
                 // Batterie kann bergab nichts aufnehmen (Rest in die Reibbremse).
                 // Ohne Klemme wirft der EV-Contrib "Charge outside allowed range",

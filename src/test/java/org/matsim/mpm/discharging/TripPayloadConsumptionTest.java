@@ -59,14 +59,15 @@ public class TripPayloadConsumptionTest {
 
     private static DriveEnergyConsumption consumption(double typePayload,
                                                       MpmDischargingModule.PayloadSource tripPayload) {
-        return MpmDischargingModule.createConsumption(CALIB, ev(typePayload), null, tripPayload);
+        return MpmDischargingModule.createConsumption(CALIB, ev(typePayload), null, tripPayload,
+                MpmDischargingModule.StopSource.NONE);
     }
 
-    /** Energie [J] auf flat (Zeit 0) und dann uphill (Zeit 1000) */
+    /** Energie [J] auf flat (0 bis 300 s) und direkt anschließend uphill (ab 300 s, ohne Halt) */
     private double[] drive(DriveEnergyConsumption consumption) {
         return new double[]{
-                consumption.calcEnergyConsumption(flat, 1.0, 0.0),
-                consumption.calcEnergyConsumption(uphill, 1.0, 1_000.0)};
+                consumption.calcEnergyConsumption(flat, 300.0, 0.0),
+                consumption.calcEnergyConsumption(uphill, 50.0, 300.0)};
     }
 
     @Test
@@ -80,7 +81,7 @@ public class TripPayloadConsumptionTest {
     /** Wechsel zwischen zwei Links: der zweite Link rechnet exakt wie ein Fahrzeug, das von Anfang an so beladen war. */
     @Test
     public void payloadChangeMatchesVehicleLoadedThatWay() {
-        double[] switched = drive(consumption(0, t -> t < 500 ? 2_600 : 19_300));
+        double[] switched = drive(consumption(0, t -> t < 250 ? 2_600 : 19_300));
         double[] heavy = drive(consumption(19_300, t -> Double.NaN));
         double[] light = drive(consumption(2_600, t -> Double.NaN));
 
@@ -90,18 +91,31 @@ public class TripPayloadConsumptionTest {
         assertTrue(heavy[1] > light[1] * 1.3, "Steigung mit 19,3 t kostet deutlich mehr als mit 2,6 t");
     }
 
+    /** QSim-Variante ohne stopsAtEnd: der Halt kommt aus der StopSource (Tracker). */
+    @Test
+    public void qsimVariantTakesStopsFromStopSource() {
+        StopAwareDriveEnergyConsumption qsim = MpmDischargingModule.createConsumption(CALIB, ev(19_300), null,
+                t -> Double.NaN, exitTime -> exitTime == 1_001.0);
+        StopAwareDriveEnergyConsumption explicit = MpmDischargingModule.createConsumption(CALIB, ev(19_300), null,
+                t -> Double.NaN, MpmDischargingModule.StopSource.NONE);
+
+        assertEquals(explicit.calcEnergyConsumption(flat, 1.0, 0.0, false), qsim.calcEnergyConsumption(flat, 1.0, 0.0), 0.0);
+        assertEquals(explicit.calcEnergyConsumption(uphill, 1.0, 1_000.0, true),
+                qsim.calcEnergyConsumption(uphill, 1.0, 1_000.0), 0.0);
+    }
+
     /** setPayload ist gleichwertig zu einem neu gebauten Modell mit dieser Zuladung. */
     @Test
     public void setPayloadEqualsFreshModel() {
         double cr = 0.0048;
         MpmDynamicBetDriveEnergyConsumption changed = model(0, cr);
         MpmDynamicBetDriveEnergyConsumption fresh = model(19_300, cr);
-        changed.calcEnergyConsumption(flat, 1.0, 0.0);
-        fresh.calcEnergyConsumption(flat, 1.0, 0.0);
+        changed.calcEnergyConsumption(flat, 300.0, 0.0);
+        fresh.calcEnergyConsumption(flat, 300.0, 0.0);
 
         changed.setPayload(19_300, cr);
-        assertEquals(fresh.calcEnergyConsumption(uphill, 1.0, 1_000.0),
-                changed.calcEnergyConsumption(uphill, 1.0, 1_000.0), 0.0);
+        assertEquals(fresh.calcEnergyConsumption(uphill, 50.0, 300.0),
+                changed.calcEnergyConsumption(uphill, 50.0, 300.0), 0.0);
     }
 
     private static MpmDynamicBetDriveEnergyConsumption model(double payload, double rollingC) {
