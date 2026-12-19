@@ -43,6 +43,8 @@ import org.matsim.core.trafficmonitoring.FreeSpeedTravelTime;
 import com.google.inject.Inject;
 import com.google.inject.Provider;
 
+import org.matsim.mpm.PowerLimitedLinkSpeedCalculator;
+import org.matsim.mpm.discharging.CalibrationParams;
 import org.matsim.mpm.discharging.MpmDischargingModule;
 
 public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
@@ -94,6 +96,10 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
 
     @Inject
     private ChargerWaitingTimeTracker chargerWaitingTimeTracker;
+
+    // Fahrtempo wie in der QSim (Leistungsgrenze am Berg, Zuladung) fuer Lenkzeit und Ankunftszeiten
+    @Inject
+    private CalibrationParams calibrationParams;
 
     @Inject
     private RouteDetourTracker routeDetourTracker;
@@ -248,7 +254,8 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
                     electricFleetSpecification, chargingInfrastructureSpecification, travelTime,
                     routingConsumptionFactory, auxConsumptionFactory, chargingPowerFactory, EvConfigGroup.get(config),
                     chargerWaitingTimeTracker, restAreas,
-                    routeDetourTracker, mpmCfg == null || mpmCfg.charging);
+                    routeDetourTracker, mpmCfg == null || mpmCfg.charging,
+                    new PowerLimitedLinkSpeedCalculator(calibrationParams, config.qsim().getTimeStepSize()));
         }
     }
 }

@@ -58,6 +58,7 @@ public final class MpmDischargingModule extends AbstractModule {
         // Kalibrierungsparameter einmalig laden (aus Datei oder Standardwerte)
         CalibrationParams calib = CalibrationParams.loadOrDefault();
         System.out.println("[MpmDischargingModule] " + calib);
+        bind(CalibrationParams.class).toInstance(calib); // auch fuer das Fahrtempo im EV-Router
 
         // Debug-CSV-Pfad im Output-Verzeichnis (wird lazy geoeffnet, da
         // OutputDirectoryHierarchy das Verzeichnis beim Start loescht/neu anlegt)

@@ -50,7 +50,7 @@ import org.matsim.core.router.RoutingModule;
 import org.matsim.core.router.RoutingRequest;
 import org.matsim.core.router.util.LeastCostPathCalculator;
 import org.matsim.core.router.util.TravelTime;
-import org.matsim.mpm.LinkSpeedFactor;
+import org.matsim.mpm.PowerLimitedLinkSpeedCalculator;
 import org.matsim.mpm.discharging.MpmDischargingModule.RoutingConsumptionFactory;
 import org.matsim.mpm.discharging.StopAwareDriveEnergyConsumption;
 import org.matsim.mpm.discharging.TripPayload;
@@ -72,9 +72,10 @@ import static org.matsim.api.core.v01.TransportMode.car;
  * This wraps a "computer science" {@link LeastCostPathCalculator}, which routes from a node to another node, into something that
  * routes from a {@link Facility} to another {@link Facility}, as we need in MATSim.
  *
- * <p>Timing-first design: mandatory regulatory stops (4.5 h → 45-min break; another 4.5 h → 11-h rest)
- * are always inserted for trips exceeding 4.5 h. Energy stops are supplemental and only inserted when
- * SoC would drop below MIN_SOC within a segment. The pattern repeats as a loop after each rest stop.
+ * <p>Timing-first design: mandatory regulatory stops (4.5 h driving → 45-min break; 9 h daily driving →
+ * 11-h rest, see {@link DriveClock}) are inserted wherever the driving clock, carried over from the
+ * previous trip of the plan, runs out. Energy stops are supplemental and only inserted when SoC would
+ * drop below MIN_SOC within a segment.
  *
  * @author jfbischoff
  */
@@ -100,9 +101,11 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     private final Set<Id<Link>> restAreaLinks;
     /** false = mpmRouting.charging: keine Energiestopps, Pausen nie an einer Ladesaeule. */
     private final boolean chargingEnabled;
+    /** Fahrtempo wie in der QSim, fuer Fahrzeiten, Lenkzeit und Verbrauchsschaetzung. */
+    private final PowerLimitedLinkSpeedCalculator speedCalculator;
     private static final double MIN_SOC = 0.2; // Minimum State of Charge
     private static final double MAX_DRIVE_TIME_WITHOUT_BREAK = 4.5 * 60 * 60; // Maximum driving time without a break in seconds
-    private static final double MAX_OVERALL_DRIVE_TIME_PER_DAY = 9 * 60 * 60; // Maximum overall allowed driving time per day in seconds
+    private static final double MAX_OVERALL_DRIVE_TIME_PER_DAY = 9 * 60 * 60; // Tageslenkzeit (EU 561/2006, ohne die zweimal je Woche erlaubten 10 h)
     private static final double BREAK_DURATION = 45 * 60; // in seconds
     private static final double REST_DURATION = 11 * 60 * 60; // in seconds
     /** Mindestaufenthalt an einer Aktivitaet, der als taegliche Ruhezeit zaehlt (verkuerzte Ruhezeit, EU 561/2006). */
@@ -123,18 +126,66 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
      *  Fahrt desselben Plans startet die Planung mit diesem Ladestand statt mit initialSoc. */
     public static final String PLANNED_ARRIVAL_SOC_ATTR = "plannedArrivalSoc";
     /** Leg-Attribute am letzten Leg jeder Fahrt fuer die Lenkzeit ueber Fahrten hinweg:
-     *  geplante Ankunftszeit [s], Lenkzeit seit der letzten Pause bei Ankunft [s] und ob die
-     *  naechste Unterbrechung eine Ruhezeit (statt einer 45-min-Pause) sein muss. */
+     *  geplante Ankunftszeit [s], Lenkzeit seit der letzten Pause und seit der letzten
+     *  Ruhezeit (Tageslenkzeit) bei Ankunft [s]. */
     public static final String PLANNED_ARRIVAL_TIME_ATTR = "plannedArrivalTime";
     public static final String DRIVING_TIME_SINCE_BREAK_ATTR = "drivingTimeSinceBreak";
-    public static final String NEXT_BREAK_IS_REST_ATTR = "nextBreakIsRest";
+    public static final String DRIVING_TIME_TODAY_ATTR = "drivingTimeToday";
+
+    /**
+     * Lenkzeit eines Fahrers (vereinfacht nach EU 561/2006): Lenkzeit seit der letzten Pause
+     * (hoechstens {@value #MAX_DRIVE_TIME_WITHOUT_BREAK} s, dann 45 min Pause) und seit der letzten
+     * Ruhezeit (hoechstens {@value #MAX_OVERALL_DRIVE_TIME_PER_DAY} s, dann 11 h Ruhezeit).
+     * Faellig ist der Stopp, dessen Grenze zuerst erreicht wird.
+     */
+    static final class DriveClock {
+        double sinceBreak;
+        double today;
+
+        DriveClock(double sinceBreak, double today) {
+            this.sinceBreak = sinceBreak;
+            this.today = today;
+        }
+
+        DriveClock copy() {
+            return new DriveClock(sinceBreak, today);
+        }
+
+        /** Lenkzeit [s] bis zum naechsten Pflichtstopp. */
+        double remaining() {
+            return Math.max(0.0, Math.min(MAX_DRIVE_TIME_WITHOUT_BREAK - sinceBreak,
+                    MAX_OVERALL_DRIVE_TIME_PER_DAY - today));
+        }
+
+        /** true: der naechste Pflichtstopp ist eine Ruhezeit (die Tageslenkzeit endet zuerst). */
+        boolean restIsNext() {
+            return MAX_OVERALL_DRIVE_TIME_PER_DAY - today <= MAX_DRIVE_TIME_WITHOUT_BREAK - sinceBreak;
+        }
+
+        void drive(double seconds) {
+            sinceBreak += seconds;
+            today += seconds;
+        }
+
+        /** Pflichtstopp nach dem Grund "Timing" (Pause) oder "Rest" (Ruhezeit). */
+        void stop(String reason) {
+            sinceBreak = 0.0;
+            if ("Rest".equals(reason)) today = 0.0;
+        }
+
+        @Override
+        public String toString() {
+            return String.format("DriveClock[sinceBreak=%.0fs, today=%.0fs]", sinceBreak, today);
+        }
+    }
     private static final String TRIP_MARKER_ATTR = "mpmTripMarker";
     private static final java.util.concurrent.atomic.AtomicLong TRIP_MARKER_COUNTER = new java.util.concurrent.atomic.AtomicLong();
     private static final double CHARGER_SEARCH_BUFFER = 10 * 60; // in seconds, additional time buffer to consider for charger search to not exceed 4,5h driving limit
     private static final double REST_AREA_GRACE = 15 * 60; // in seconds, grace period past 4.5h limit to still accept a rest area (Rastplatz)
     private static final double CHARGER_SELECTION_MAX_DETOUR = 10_000.0; // 10 km in meters — max allowed detour for charger candidate selection
-    private static final double CHARGER_MIN_SEGMENT_TIME = 4.0 * 3600; // 4h — don't stop too early in segment
-    private static final double CHARGER_MAX_SEGMENT_TIME = 5.0 * 3600; // 5h — max grace beyond 4.5h limit
+    /** Zeitfenster um die faellige Pause/Ruhezeit, in dem ein Lader dafuer in Frage kommt (bei 4,5 h: 4 h bis 5 h). */
+    private static final double CHARGER_WINDOW_BEFORE = 0.5 * 3600; // don't stop too early in segment
+    private static final double CHARGER_WINDOW_AFTER = 0.5 * 3600;  // max grace beyond the limit
     /** Nur noch Rückfallwert für Personen ohne E-Fahrzeug; BETs nutzen maximumVelocity ihres VehicleType. */
     static final double DEFAULT_MAX_VEHICLE_SPEED = 18.056; // in m/s (65 km/h)
     private static final double MAX_FAST_SOC = 0.9; // Schnellladen nur bis 90% SoC
@@ -186,7 +237,8 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                               RoutingConsumptionFactory routingConsumptionFactory, AuxEnergyConsumption.Factory auxConsumptionFactory,
                               ChargingPower.Factory chargingPowerFactory, EvConfigGroup evConfigGroup, ChargerWaitingTimeTracker waitingTimeTracker,
                               List<RestAreaSpecification> restAreas,
-                              RouteDetourTracker routeDetourTracker, boolean chargingEnabled) {
+                              RouteDetourTracker routeDetourTracker, boolean chargingEnabled,
+                              PowerLimitedLinkSpeedCalculator speedCalculator) {
         this.travelTime = travelTime;
         Gbl.assertNotNull(network);
         this.delegate = delegate;
@@ -202,6 +254,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         this.waitingTimeTracker = waitingTimeTracker;
         this.routeDetourTracker = routeDetourTracker;
         this.chargingEnabled = chargingEnabled;
+        this.speedCalculator = speedCalculator;
         this.restAreaLinks = restAreas.stream()
                 .map(RestAreaSpecification::linkId)
                 .collect(Collectors.toSet());
@@ -230,11 +283,13 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
             final TripStart start = tripStart(person, request.getAttributes(), ev, departureTime);
             final double startEnergy = start.energy();
 
-            StopPlan stopPlan = computeStops(basicLeg, ev, payload, startEnergy, start.nextIsRest(), start.drivingTime());
+            StopPlan stopPlan = computeStops(basicLeg, ev, payload, startEnergy, start.clock());
             if (stopPlan.isEmpty()) {
-                double drive = drivingTime(ev, basicLeg);
+                double drive = drivingTime(ev, payload, basicLeg);
+                DriveClock atArrival = start.clock().copy();
+                atArrival.drive(drive);
                 setArrivalState(basicLeg, ev, startEnergy - stopPlan.totalTripConsumption,
-                        start.departure() + drive, start.drivingTime() + drive, start.nextIsRest());
+                        start.departure() + drive, atArrival);
                 return basicRoute;
             }
 
@@ -249,8 +304,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
             Facility lastFrom = fromFacility;
             double lastArrivaltime = start.departure();
             double currentEnergy = startEnergy;
-            boolean nextIsRest = start.nextIsRest();
-            double timeInCurrentSegment = start.drivingTime(); // accumulated driving time since last timing/rest stop
+            DriveClock clock = start.clock().copy(); // Lenkzeit seit Pause und Ruhezeit
 
             int whileLoopCount = 0;
             while (true) {
@@ -260,21 +314,21 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                             + " lastFrom=" + lastFrom.getLinkId()
                             + " toFacility=" + toFacility.getLinkId()
                             + " currentEnergy=" + currentEnergy
-                            + " nextIsRest=" + nextIsRest
-                            + " timeInCurrentSegment=" + timeInCurrentSegment);
+                            + " " + clock);
                 }
                 // Recompute remaining basic route from current position to destination.
                 List<? extends PlanElement> remainingBasicRoute = delegate.calcRoute(
                         DefaultRoutingRequest.of(lastFrom, toFacility, lastArrivaltime, person, request.getAttributes()));
                 Leg remainingBasicLeg = (Leg) remainingBasicRoute.get(0);
 
-                StopPlan plan = computeStops(remainingBasicLeg, ev, payload, currentEnergy, nextIsRest, timeInCurrentSegment);
+                StopPlan plan = computeStops(remainingBasicLeg, ev, payload, currentEnergy, clock);
 
                 if (plan.isEmpty()) {
                     stagedRoute.addAll(remainingBasicRoute); // final direct leg — no more stops needed
-                    double drive = drivingTime(ev, remainingBasicLeg);
+                    double drive = drivingTime(ev, payload, remainingBasicLeg);
+                    clock.drive(drive);
                     setArrivalState(remainingBasicLeg, ev, currentEnergy - plan.totalTripConsumption,
-                            lastArrivaltime + drive, timeInCurrentSegment + drive, nextIsRest);
+                            lastArrivaltime + drive, clock);
                     break;
                 }
 
@@ -287,12 +341,12 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                 // This avoids a separate timing stop a few minutes later.
                 if ("Energy".equals(stopReason)) {
                     double timeToStop = 0.0;
-                    for (Map.Entry<Link, Double> ttEntry : estimateTravelTime(ev, remainingBasicLeg).entrySet()) {
+                    for (Map.Entry<Link, Double> ttEntry : estimateTravelTime(ev, payload, remainingBasicLeg).entrySet()) {
                         timeToStop += ttEntry.getValue();
                         if (ttEntry.getKey().equals(stopLocation)) break;
                     }
-                    if (timeInCurrentSegment + timeToStop >= CHARGER_MIN_SEGMENT_TIME) {
-                        stopReason = nextIsRest ? "Rest" : "Timing";
+                    if (timeToStop >= clock.remaining() - CHARGER_WINDOW_BEFORE) {
+                        stopReason = clock.restIsNext() ? "Rest" : "Timing";
                     }
                 }
 
@@ -382,8 +436,8 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
 
                         boolean isAtCurrentPosition = candFacility.getLinkId().equals(lastFrom.getLinkId());
                         boolean withinTimeWindow = "Energy".equals(stopReason)
-                                || (timeInCurrentSegment + d1Time >= CHARGER_MIN_SEGMENT_TIME
-                                    && timeInCurrentSegment + d1Time <= CHARGER_MAX_SEGMENT_TIME);
+                                || (d1Time >= clock.remaining() - CHARGER_WINDOW_BEFORE
+                                    && d1Time <= clock.remaining() + CHARGER_WINDOW_AFTER);
                         if (detour <= CHARGER_SELECTION_MAX_DETOUR && withinTimeWindow) {
                             feasibleChargers.add(candidate);
                             feasibleLegs.add(toChargerLeg);
@@ -415,9 +469,9 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                             if (scoreI < scoreBest) {
                                 bestIdx = i;
                             } else if (scoreI == scoreBest) {
-                                // Tiebreak: prefer charger closest to the 4.5h driving limit
-                                double timediffI    = Math.abs(timeInCurrentSegment + feasibleD1Times.get(i)       - MAX_DRIVE_TIME_WITHOUT_BREAK);
-                                double timediffBest = Math.abs(timeInCurrentSegment + feasibleD1Times.get(bestIdx) - MAX_DRIVE_TIME_WITHOUT_BREAK);
+                                // Tiebreak: prefer charger closest to the driving limit
+                                double timediffI    = Math.abs(feasibleD1Times.get(i)       - clock.remaining());
+                                double timediffBest = Math.abs(feasibleD1Times.get(bestIdx) - clock.remaining());
                                 if (timediffI < timediffBest) bestIdx = i;
                             }
                         }
@@ -432,7 +486,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                         selectedCharger = fallbackCharger;
                         subLeg = fallbackLeg;
                     }
-                    double subLegTime = (subLeg != null) ? subLeg.getTravelTime().seconds() : 0.0;
+                    double subLegTime = (subLeg != null) ? drivingTime(ev, payload, subLeg) : 0.0;
 
                     double chargerPower = chargingPower(ev, selectedCharger); // min(plug_power, Fahrzeug)
                     Link selectedChargerLink = network.getLinks().get(selectedCharger.getLinkId());
@@ -457,18 +511,16 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                             double energyChargedNull = Math.min(consumptionToNextNull + ENERGY_STOP_BUFFER_J, maxChargeableNull);
                             currentEnergy = Math.min(currentEnergy + energyChargedNull, maxEnergyAtStop);
                             chargingDurationNull = Math.max(1.0, energyChargedNull) / chargerPower + CHARGING_OVERHEAD;
-                            // timeInCurrentSegment unchanged (zero travel time to charger)
+                            // clock unchanged (zero travel time to charger)
                         } else if ("Rest".equals(stopReason)) {
                             currentEnergy = ev.getBatteryCapacity();
-                            timeInCurrentSegment = 0.0;
-                            nextIsRest = !nextIsRest;
+                            clock.stop(stopReason);
                             chargingDurationNull = REST_DURATION;
                         } else { // "Timing"
                             currentEnergy = Math.min(
                                     currentEnergy + (BREAK_DURATION - CHARGING_OVERHEAD) * chargerPower,
                                     maxEnergyAtStop);
-                            timeInCurrentSegment = 0.0;
-                            nextIsRest = !nextIsRest;
+                            clock.stop(stopReason);
                             chargingDurationNull = BREAK_DURATION;
                         }
 
@@ -534,17 +586,17 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                     if ("Energy".equals(stopReason)) {
                         double energyCharged = (chargingDuration - CHARGING_OVERHEAD) * chargerPower;
                         currentEnergy = Math.min(energyAtCharger + energyCharged, maxEnergyAtStop);
-                        timeInCurrentSegment += subLegTime;                // driving clock does NOT reset for energy stop
+                        clock.drive(subLegTime);                           // driving clock does NOT reset for energy stop
                     } else if ("Rest".equals(stopReason)) {
                         currentEnergy = ev.getBatteryCapacity();           // assume full after 11-h rest
-                        timeInCurrentSegment = 0.0;                        // driving clock resets
-                        nextIsRest = !nextIsRest;
+                        clock.drive(subLegTime);
+                        clock.stop(stopReason);                            // driving clock resets
                     } else { // "Timing"
                         currentEnergy = Math.min(
                                 energyAtCharger + (BREAK_DURATION - CHARGING_OVERHEAD) * chargerPower,
                                 maxEnergyAtStop);
-                        timeInCurrentSegment = 0.0;                        // driving clock resets
-                        nextIsRest = !nextIsRest;
+                        clock.drive(subLegTime);
+                        clock.stop(stopReason);                            // driving clock resets
                     }
 
                 } else {
@@ -562,7 +614,9 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                         double legConsumption = estimateConsumption(ev, payload, leg)
                                 .values().stream().mapToDouble(Double::doubleValue).sum();
                         currentEnergy = Math.max(0.0, currentEnergy - legConsumption);
-                        lastArrivaltime = leg.getDepartureTime().seconds() + leg.getTravelTime().seconds();
+                        double legTime = drivingTime(ev, payload, leg);
+                        clock.drive(legTime);
+                        lastArrivaltime = leg.getDepartureTime().seconds() + legTime;
                         stagedRoute.add(leg);
                     } else {
                         // Rest area is co-located: insert zero-length leg for Leg-Activity alternation.
@@ -579,8 +633,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                     lastFrom = stopFacility;
 
                     // Resting break resets the regulatory driving clock.
-                    timeInCurrentSegment = 0.0;
-                    nextIsRest = !nextIsRest;
+                    clock.stop(stopReason);
                 }
             }
             // Record route detour data for statistics.
@@ -606,25 +659,26 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     /**
      * Computes charging and rest stop locations for the given route leg using a timing-first loop.
      *
-     * <p>The outer loop processes one 4.5-h driving segment per iteration:
+     * <p>The outer loop processes one driving segment per iteration, up to the next mandatory stop
+     * of the {@link DriveClock} (at most 4.5 h, less if the daily driving time ends first):
      * <ol>
-     *   <li>Find the next timing/rest stop (4.5 h from the current segment start).</li>
+     *   <li>Find the next timing/rest stop.</li>
      *   <li>Find an energy stop within that segment if SoC would drop below MIN_SOC.</li>
      *   <li>Append stops to the plan and advance the segment-start pointer.</li>
      * </ol>
      *
      * <p>Timing stops use reason {@code "Timing"} (45-min break) and rest stops use {@code "Rest"}
-     * (11-h overnight rest), alternating after each timing stop. Energy stops use reason {@code "Energy"}.
+     * (11-h overnight rest), whichever limit of the clock is reached first. Energy stops use reason {@code "Energy"}.
      * All stops carry their cumulative energy consumption from trip start in
      * {@link StopPlan#cumulativeConsumptionToStop}.
      *
      * @param payload Zuladung der Fahrt [kg]; NaN = Zuladung des Fahrzeugtyps
+     * @param startClock Lenkzeit zu Beginn des Legs (wird nicht veraendert)
      */
     private StopPlan computeStops(Leg basicLeg, ElectricVehicleSpecification ev, double payload,
-                                   double initialEnergy, boolean firstIsRest,
-                                   double timeAlreadyDrivenInSegment) {
+                                   double initialEnergy, DriveClock startClock) {
         Map<Link, Double> estimatedEnergyConsumption = estimateConsumption(ev, payload, basicLeg);
-        Map<Link, Double> estimatedTravelTime = estimateTravelTime(ev, basicLeg);
+        Map<Link, Double> estimatedTravelTime = estimateTravelTime(ev, payload, basicLeg);
 
         double totalConsumption = estimatedEnergyConsumption.values().stream()
                 .mapToDouble(Double::doubleValue).sum();
@@ -638,19 +692,20 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         // Loop state
         Link segmentStart = null;   // null = trip origin
         double currentEnergy = initialEnergy;
-        boolean nextIsRest = firstIsRest;
+        DriveClock clock = startClock.copy();
         double cumConsFromStart = 0.0;
-        // Only the first segment uses timeAlreadyDrivenInSegment; subsequent segments start fresh.
-        boolean firstSegment = true;
 
         while (true) {
-            // A. Find the next timing/rest stop (4.5 h from segmentStart).
-            // candidateLink           = last link with cumulative time <= 4.5h - buffer (charger search reference).
-            // timingLink              = first link where cumulative time >= 4.5h (the regulatory limit).
+            // A. Find the next timing/rest stop (limit = remaining driving time of the clock, <= 4.5 h).
+            // candidateLink           = last link with cumulative time <= limit - buffer (charger search reference).
+            // timingLink              = first link where cumulative time >= limit (the regulatory limit).
             // lastRestAreaInSegment   = last route link within the timing window that has a rest area.
+            final double limit = clock.remaining();
+            final boolean nextIsRest = clock.restIsNext();
             boolean segStartFoundT = (segmentStart == null);
-            double runningTime = firstSegment ? timeAlreadyDrivenInSegment : 0.0;
-            firstSegment = false;
+            double runningTime = 0.0;
+            double timeAtCandidate = 0.0;
+            double timeAt415 = 0.0, timeAt430 = 0.0, timeAt445 = 0.0;
             Link candidateLink = null;
             Link timingLink = null;
             Link lastRestAreaBefore415 = null;  // last rest area within 4:30h − grace  (< 4:15h)
@@ -665,24 +720,28 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                     continue;   // skip segmentStart and all links before it
                 }
                 runningTime += e.getValue();
-                if (runningTime <= MAX_DRIVE_TIME_WITHOUT_BREAK - CHARGER_SEARCH_BUFFER) {
+                if (runningTime <= limit - CHARGER_SEARCH_BUFFER) {
                     candidateLink = e.getKey();
+                    timeAtCandidate = runningTime;
                 }
-                if (timingLink == null && runningTime >= MAX_DRIVE_TIME_WITHOUT_BREAK) {
+                if (timingLink == null && runningTime >= limit) {
                     timingLink = e.getKey();
                 }
                 if (restAreaLinks.contains(e.getKey().getId())) {
-                    if (runningTime <= MAX_DRIVE_TIME_WITHOUT_BREAK - REST_AREA_GRACE) {
+                    if (runningTime <= limit - REST_AREA_GRACE) {
                         lastRestAreaBefore415 = e.getKey();
+                        timeAt415 = runningTime;
                     }
-                    if (runningTime <= MAX_DRIVE_TIME_WITHOUT_BREAK) {
+                    if (runningTime <= limit) {
                         lastRestAreaBefore430 = e.getKey();
+                        timeAt430 = runningTime;
                     }
-                    if (runningTime <= MAX_DRIVE_TIME_WITHOUT_BREAK + REST_AREA_GRACE) {
+                    if (runningTime <= limit + REST_AREA_GRACE) {
                         lastRestAreaBefore445 = e.getKey();
+                        timeAt445 = runningTime;
                     }
                 }
-                if (timingLink != null && runningTime > MAX_DRIVE_TIME_WITHOUT_BREAK + REST_AREA_GRACE) {
+                if (timingLink != null && runningTime > limit + REST_AREA_GRACE) {
                     break;
                 }
             }
@@ -693,12 +752,16 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
             boolean graceFindsBetter = applyGrace && (lastRestAreaBefore445 != lastRestAreaBefore415);
 
             Link lastRestAreaInSegment;
+            double timeAtRestArea;
             if (!applyGrace) {
                 lastRestAreaInSegment = lastRestAreaBefore430;       // rest area in [4:15h, 4:30h]
+                timeAtRestArea = timeAt430;
             } else if (graceFindsBetter) {
                 lastRestAreaInSegment = lastRestAreaBefore445;       // grace improved result
+                timeAtRestArea = timeAt445;
             } else {
                 lastRestAreaInSegment = null;                        // no improvement → fall back to timingLink
+                timeAtRestArea = timeAt415;                          // unused
             }
 
             if (timingLink == null) {
@@ -838,7 +901,8 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
             // Falls back to candidateLink (charger search reference) if no rest area is available.
             segmentStart = stopsAtRestArea ? lastRestAreaInSegment : candidateLink;
             cumConsFromStart += stopsAtRestArea ? cumConsToRestArea : cumSegmentCons;
-            nextIsRest = !nextIsRest;
+            clock.drive(stopsAtRestArea ? timeAtRestArea : timeAtCandidate);
+            clock.stop(nextIsRest ? "Rest" : "Timing");
         }
 
         double[] cumulative = cumulativeList.stream().mapToDouble(Double::doubleValue).toArray();
@@ -891,7 +955,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         for (int i = 0; i < links.size(); i++) {
             Link l = links.get(i);
             //double travelT = travelTime.getLinkTravelTime(l, basicLeg.getDepartureTime().seconds(), null, null);
-            double travelT = l.getLength() / (Math.min(maxVehicleSpeed(ev), l.getFreespeed()) * LinkSpeedFactor.of(l));
+            double travelT = linkTravelTime(ev, l, linkEnterTime, payload);
             // Jede (Teil-)Fahrt endet mit einem Halt (Ziel, Lade- oder Ruhestopp): auf dem
             // letzten Link bremst das Fahrzeug auf 0, wie in der QSim.
             boolean stopsAtEnd = i == links.size() - 1;
@@ -917,9 +981,8 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         return pseudoVehicle.getChargingPower().calcChargingPower(charger);
     }
 
-    /** Zustand zu Beginn einer Fahrt: geplante Abfahrt [s], Ladestand [J], Lenkzeit seit der
-     *  letzten Pause [s] und ob die naechste Unterbrechung eine Ruhezeit sein muss. */
-    private record TripStart(double departure, double energy, double drivingTime, boolean nextIsRest) {}
+    /** Zustand zu Beginn einer Fahrt: geplante Abfahrt [s], Ladestand [J] und Lenkzeit. */
+    private record TripStart(double departure, double energy, DriveClock clock) {}
 
     /**
      * Zustand zu Beginn einer Fahrt aus dem letzten Leg der vorigen Fahrt im Plan (Leg-Attribute
@@ -931,7 +994,8 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
      *
      * <p>Lenkzeit: Die geplante Zeit an der Aktivitaet zwischen den Fahrten ist die Abfahrt dieser
      * Fahrt minus die geplante Ankunft der vorigen. Mindestens {@value #MIN_DAILY_REST_AT_ACTIVITY} s zaehlen als taegliche
-     * Ruhezeit, mindestens {@value #BREAK_DURATION} s als Pause; kuerzere Aufenthalte (Be- und
+     * Ruhezeit (beide Lenkzeiten auf 0), mindestens {@value #BREAK_DURATION} s als Pause (nur die
+     * Lenkzeit seit der Pause auf 0); kuerzere Aufenthalte (Be- und
      * Entladen ist nach EU 561/2006 andere Arbeit, keine Pause) unterbrechen die Lenkzeit nicht.
      *
      * <p>Der PlanRouter routet die Fahrten eines Plans in Reihenfolge, die vorige Fahrt traegt also
@@ -941,25 +1005,26 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     private static TripStart tripStart(Person person, Attributes tripAttributes,
                                        ElectricVehicleSpecification ev, double departureTime) {
         Leg previous = previousTripLastLeg(person, tripAttributes);
-        if (previous == null) return new TripStart(departureTime, ev.getInitialCharge(), 0.0, false);
+        if (previous == null) return new TripStart(departureTime, ev.getInitialCharge(), new DriveClock(0.0, 0.0));
         var attrs = previous.getAttributes();
 
         double energy = attrs.getAttribute(PLANNED_ARRIVAL_SOC_ATTR) instanceof Number soc
                 ? soc.doubleValue() * ev.getBatteryCapacity() : ev.getInitialCharge();
         if (!(attrs.getAttribute(PLANNED_ARRIVAL_TIME_ATTR) instanceof Number arrival)) {
-            return new TripStart(departureTime, energy, 0.0, false);
+            return new TripStart(departureTime, energy, new DriveClock(0.0, 0.0));
         }
         double departure = Math.max(departureTime, arrival.doubleValue());
-        double drivingTime = attrs.getAttribute(DRIVING_TIME_SINCE_BREAK_ATTR) instanceof Number d ? d.doubleValue() : 0.0;
-        boolean nextIsRest = Boolean.TRUE.equals(attrs.getAttribute(NEXT_BREAK_IS_REST_ATTR));
+        DriveClock clock = new DriveClock(
+                attrs.getAttribute(DRIVING_TIME_SINCE_BREAK_ATTR) instanceof Number b ? b.doubleValue() : 0.0,
+                attrs.getAttribute(DRIVING_TIME_TODAY_ATTR) instanceof Number d ? d.doubleValue() : 0.0);
 
         double stay = departure - arrival.doubleValue();
         if (stay >= MIN_DAILY_REST_AT_ACTIVITY) {
-            return new TripStart(departure, energy, 0.0, false);  // Ruhezeit: neuer Tag
+            clock.stop("Rest");      // Ruhezeit: neuer Tag
         } else if (stay >= BREAK_DURATION) {
-            return new TripStart(departure, energy, 0.0, true);   // Pause: danach ist eine Ruhezeit faellig
+            clock.stop("Timing");    // Pause: die Tageslenkzeit laeuft weiter
         }
-        return new TripStart(departure, energy, drivingTime, nextIsRest);
+        return new TripStart(departure, energy, clock);
     }
 
     /**
@@ -999,18 +1064,18 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
 
     /** Schreibt den geplanten Zustand bei Ankunft an das letzte Leg einer Fahrt (siehe {@link #tripStart}). */
     private static void setArrivalState(Leg lastLeg, ElectricVehicleSpecification ev, double arrivalEnergy,
-                                        double arrivalTime, double drivingTimeSinceBreak, boolean nextIsRest) {
+                                        double arrivalTime, DriveClock clock) {
         double soc = Math.max(0.0, Math.min(arrivalEnergy, ev.getBatteryCapacity())) / ev.getBatteryCapacity();
         var attrs = lastLeg.getAttributes();
         attrs.putAttribute(PLANNED_ARRIVAL_SOC_ATTR, soc);
         attrs.putAttribute(PLANNED_ARRIVAL_TIME_ATTR, arrivalTime);
-        attrs.putAttribute(DRIVING_TIME_SINCE_BREAK_ATTR, drivingTimeSinceBreak);
-        attrs.putAttribute(NEXT_BREAK_IS_REST_ATTR, nextIsRest);
+        attrs.putAttribute(DRIVING_TIME_SINCE_BREAK_ATTR, clock.sinceBreak);
+        attrs.putAttribute(DRIVING_TIME_TODAY_ATTR, clock.today);
     }
 
     /** Geschaetzte Fahrzeit [s] eines Legs, wie sie {@link #computeStops} fuer die Lenkzeit zaehlt. */
-    private double drivingTime(ElectricVehicleSpecification ev, Leg leg) {
-        return estimateTravelTime(ev, leg).values().stream().mapToDouble(Double::doubleValue).sum();
+    private double drivingTime(ElectricVehicleSpecification ev, double payload, Leg leg) {
+        return estimateTravelTime(ev, payload, leg).values().stream().mapToDouble(Double::doubleValue).sum();
     }
 
     /** Höchstgeschwindigkeit des Fahrzeugs [m/s], identisch zur Begrenzung in der QSim. */
@@ -1018,16 +1083,22 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
         return ev.getMatsimVehicle().getType().getMaximumVelocity();
     }
 
-    private Map<Link, Double> estimateTravelTime(ElectricVehicleSpecification ev, Leg basicLeg) {
+    private Map<Link, Double> estimateTravelTime(ElectricVehicleSpecification ev, double payload, Leg basicLeg) {
         NetworkRoute route = (NetworkRoute)basicLeg.getRoute();
         List<Link> links = NetworkUtils.getLinks(network, route.getLinkIds());
         Map<Link, Double> travelTimes = new LinkedHashMap<>();
+        double time = basicLeg.getDepartureTime().seconds();
         for (Link l : links) {
-            //double travelT = travelTime.getLinkTravelTime(l, basicLeg.getDepartureTime().seconds(), null, null);
-            double travelT = l.getLength() / (Math.min(maxVehicleSpeed(ev), l.getFreespeed()) * LinkSpeedFactor.of(l));
+            double travelT = linkTravelTime(ev, l, time, payload);
             travelTimes.put(l, travelT);
+            time += travelT;
         }
         return travelTimes;
+    }
+
+    /** Fahrzeit [s] auf dem Link mit dem Fahrtempo der QSim (ohne deren Rundung auf Zeitschritte). */
+    private double linkTravelTime(ElectricVehicleSpecification ev, Link link, double time, double payload) {
+        return link.getLength() / speedCalculator.drivingSpeed(ev.getMatsimVehicle().getType(), link, time, payload);
     }
 
     private Leg createZeroLengthLeg(Id<Link> linkId, double departureTime) {

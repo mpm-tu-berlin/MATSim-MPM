@@ -10,6 +10,7 @@ import org.matsim.mpm.discharging.CalibrationParams;
 import org.matsim.mpm.discharging.TripPayload;
 import org.matsim.utils.objectattributes.attributable.Attributes;
 import org.matsim.vehicles.Vehicle;
+import org.matsim.vehicles.VehicleType;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -128,14 +129,28 @@ public final class PowerLimitedLinkSpeedCalculator implements LinkSpeedCalculato
         return freeDrivingSpeed(vehicle, link, time) * LinkSpeedFactor.of(link);
     }
 
+    /**
+     * Fahrtempo eines Fahrzeugs dieses Typs auf dem Link, wie in der QSim, aber ohne Rundungsausgleich:
+     * fuer die Planung im Router.
+     * @param payloadKg Zuladung [kg]; NaN = payload des VehicleType
+     */
+    public double drivingSpeed(VehicleType type, Link link, double time, double payloadKg) {
+        return freeDrivingSpeed(type, type.getMaximumVelocity(), link, time, payloadKg) * LinkSpeedFactor.of(link);
+    }
+
     /** Tempo bei freier Fahrt, ohne den Zeitfaktor des Links. */
     private double freeDrivingSpeed(QVehicle vehicle, Link link, double time) {
-        double speedLimit = Math.min(link.getFreespeed(time), vehicle.getMaximumVelocity());
+        return freeDrivingSpeed(vehicle.getVehicle().getType(), vehicle.getMaximumVelocity(), link, time,
+                tripPayload.payloadAt(vehicle.getId(), time));
+    }
+
+    private double freeDrivingSpeed(VehicleType type, double vehicleMax, Link link, double time, double tripPayloadKg) {
+        double speedLimit = Math.min(link.getFreespeed(time), vehicleMax);
 
         // --- Fahrzeugparameter aus VehicleType-Attributen ---
-        Attributes attrs = vehicle.getVehicle().getType().getEngineInformation().getAttributes();
+        Attributes attrs = type.getEngineInformation().getAttributes();
         double mass           = attrOrDefault(attrs, "mass",           12_000.0);
-        double payload        = tripPayload.payloadAt(vehicle.getId(), time);
+        double payload        = tripPayloadKg;
         if (Double.isNaN(payload)) {
             payload           = attrOrDefault(attrs, "payload",             0.0);
         }

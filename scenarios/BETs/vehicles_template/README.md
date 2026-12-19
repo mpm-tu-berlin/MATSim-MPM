@@ -63,7 +63,10 @@ aus Linklänge und physikalisch erreichbarer Geschwindigkeit.
 - **Ladestand über mehrere Fahrten:** Der Router plant jede Fahrt mit dem geplanten Ladestand bei Ankunft der
   vorigen Fahrt (Leg-Attribut `plannedArrivalSoc` in den Output-Plänen), nicht mit `initialSoc`. Laden an
   Hauptaktivitäten (z. B. über Nacht im Depot) ist nicht modelliert.
-- **Lenkzeit über mehrere Fahrten:** Auch die Lenkzeit seit der letzten Pause läuft über die Fahrten weiter.
+- **Lenk- und Ruhezeiten:** Der Router plant nach 4,5 h Lenkzeit eine Pause von 45 min und nach 9 h
+  Tageslenkzeit eine Ruhezeit von 11 h ein, je nachdem, was zuerst erreicht ist (vereinfacht nach EU 561/2006:
+  ohne 10-h-Tage, geteilte Pausen und Wochenruhezeit).
+- **Lenkzeit über mehrere Fahrten:** Beide Lenkzeiten laufen über die Fahrten weiter.
   Ein geplanter Aufenthalt an einer Aktivität von mindestens 45 min zählt als Pause, von mindestens 9 h als
   Ruhezeit. Kürzere Aufenthalte wie Be- und Entladen unterbrechen die Lenkzeit nicht. Kommt der Lkw später an
   als die Endzeit der Aktivität, fährt er sofort weiter, der Aufenthalt zählt dann als 0. Der Router plant die
