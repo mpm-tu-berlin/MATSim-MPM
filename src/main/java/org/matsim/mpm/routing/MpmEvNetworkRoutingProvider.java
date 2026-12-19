@@ -248,7 +248,7 @@ public class MpmEvNetworkRoutingProvider implements Provider<RoutingModule> {
                     electricFleetSpecification, chargingInfrastructureSpecification, travelTime,
                     routingConsumptionFactory, auxConsumptionFactory, chargingPowerFactory, EvConfigGroup.get(config),
                     chargerWaitingTimeTracker, restAreas,
-                    routeDetourTracker);
+                    routeDetourTracker, mpmCfg == null || mpmCfg.charging);
         }
     }
 }

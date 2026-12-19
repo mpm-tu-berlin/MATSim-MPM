@@ -25,6 +25,13 @@ public final class MpmRoutingConfigGroup extends ReflectiveConfigGroup {
              "If not set, agents stopping for regulatory breaks stop at an arbitrary route link.")
     public String restAreasFile = null;
 
+    @Parameter
+    @Comment("false: the router never plans charging: no energy stops, and regulatory breaks/rests are " +
+             "taken on the route or at a rest area instead of at a charger. For studies of distance, " +
+             "driving times and consumption; give the vehicles a large battery so they never run empty. " +
+             "Default true.")
+    public boolean charging = true;
+
     public MpmRoutingConfigGroup() {
         super(GROUP_NAME);
     }
