@@ -55,6 +55,7 @@ import org.matsim.mpm.discharging.MpmDischargingModule.RoutingConsumptionFactory
 import org.matsim.mpm.discharging.StopAwareDriveEnergyConsumption;
 import org.matsim.mpm.discharging.TripPayload;
 import org.matsim.facilities.Facility;
+import org.matsim.utils.objectattributes.attributable.Attributes;
 import org.matsim.vehicles.Vehicle;
 
 import java.util.*;
@@ -117,6 +118,8 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     /** Leg-Attribut am letzten Leg jeder Fahrt: geplanter SoC [0..1] bei Ankunft. Die naechste
      *  Fahrt desselben Plans startet die Planung mit diesem Ladestand statt mit initialSoc. */
     public static final String PLANNED_ARRIVAL_SOC_ATTR = "plannedArrivalSoc";
+    private static final String TRIP_MARKER_ATTR = "mpmTripMarker";
+    private static final java.util.concurrent.atomic.AtomicLong TRIP_MARKER_COUNTER = new java.util.concurrent.atomic.AtomicLong();
     private static final double CHARGER_SEARCH_BUFFER = 10 * 60; // in seconds, additional time buffer to consider for charger search to not exceed 4,5h driving limit
     private static final double REST_AREA_GRACE = 15 * 60; // in seconds, grace period past 4.5h limit to still accept a rest area (Rastplatz)
     private static final double CHARGER_SELECTION_MAX_DETOUR = 10_000.0; // 10 km in meters — max allowed detour for charger candidate selection
@@ -213,7 +216,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
             // Zuladung dieser Fahrt [kg] aus der Startaktivitaet (Trip-Attribute); NaN = Fahrzeugtyp
             final double payload = TripPayload.of(request.getAttributes());
             // Ladestand zu Beginn dieser Fahrt: geplante Ankunft der vorigen Fahrt, sonst initialSoc
-            final double startEnergy = plannedStartEnergy(person, departureTime, ev);
+            final double startEnergy = plannedStartEnergy(person, request.getAttributes(), ev);
 
             StopPlan stopPlan = computeStops(basicLeg, ev, payload, startEnergy, false, 0.0);
             if (stopPlan.isEmpty()) {
@@ -892,33 +895,44 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
 
     /**
      * Geplanter Ladestand [J] zu Beginn einer Fahrt: der geplante Ankunfts-SoC
-     * ({@value #PLANNED_ARRIVAL_SOC_ATTR}) der vorigen Fahrt im ausgewaehlten Plan, also des
-     * gerouteten Legs, das als letztes vor der Abfahrt ankommt. Ohne ein solches Leg (erste Fahrt)
-     * gilt der Start-Ladestand des Fahrzeugs.
+     * ({@value #PLANNED_ARRIVAL_SOC_ATTR}) der vorigen Fahrt im Plan, also des letzten Legs mit
+     * diesem Attribut vor der Startaktivitaet. Ohne ein solches Leg (erste Fahrt) gilt der
+     * Start-Ladestand des Fahrzeugs.
      *
-     * Der PlanRouter routet die Fahrten eines Plans in Reihenfolge: die vorige Fahrt traegt schon
-     * ihren neuen Ankunfts-SoC, spaetere Fahrten kommen erst nach dieser Abfahrt an. Ueber die
-     * Startaktivitaet laesst sich die Fahrt nicht finden, weil MATSim fuer Aktivitaeten ohne
-     * Attribute bei jedem Aufruf ein neues Attributes-Objekt liefert.
+     * Der PlanRouter routet die Fahrten eines Plans in Reihenfolge, die vorige Fahrt traegt also
+     * schon ihren neuen Ankunfts-SoC. Die Fahrt wird ueber die Reihenfolge im Plan gefunden, nicht
+     * ueber Uhrzeiten: Endzeiten aus Daten liegen oft vor der berechneten Ankunft.
+     *
+     * Die Trip-Attribute sind die Attribute der Startaktivitaet. Fuer Aktivitaeten ohne Attribute
+     * liefert MATSim aber bei jedem Aufruf ein neues Objekt, ein Vergleich der Objekte findet sie
+     * nicht. Deshalb kurz eine Marke setzen, die Aktivitaet daran erkennen und die Marke entfernen.
      */
-    private static double plannedStartEnergy(Person person, double departureTime,
+    private static double plannedStartEnergy(Person person, Attributes tripAttributes,
                                              ElectricVehicleSpecification ev) {
-        Plan plan = person == null ? null : person.getSelectedPlan();
-        if (plan == null) return ev.getInitialCharge();
-        double latestArrival = Double.NEGATIVE_INFINITY;
-        double soc = Double.NaN;
-        for (PlanElement element : plan.getPlanElements()) {
-            if (element instanceof Leg leg
-                    && leg.getAttributes().getAttribute(PLANNED_ARRIVAL_SOC_ATTR) instanceof Number arrivalSoc
-                    && leg.getDepartureTime().isDefined() && leg.getTravelTime().isDefined()) {
-                double arrival = leg.getDepartureTime().seconds() + leg.getTravelTime().seconds();
-                if (arrival <= departureTime + 1e-6 && arrival > latestArrival) {
-                    latestArrival = arrival;
-                    soc = arrivalSoc.doubleValue();
+        if (person == null || tripAttributes == null) return ev.getInitialCharge();
+        String marker = "trip-" + TRIP_MARKER_COUNTER.incrementAndGet();
+        tripAttributes.putAttribute(TRIP_MARKER_ATTR, marker);
+        try {
+            for (Plan plan : person.getPlans()) {
+                List<PlanElement> elements = plan.getPlanElements();
+                for (int i = 0; i < elements.size(); i++) {
+                    if (elements.get(i) instanceof Activity origin
+                            && marker.equals(origin.getAttributes().getAttribute(TRIP_MARKER_ATTR))) {
+                        origin.getAttributes().removeAttribute(TRIP_MARKER_ATTR);
+                        for (int j = i - 1; j >= 0; j--) {
+                            if (elements.get(j) instanceof Leg leg
+                                    && leg.getAttributes().getAttribute(PLANNED_ARRIVAL_SOC_ATTR) instanceof Number soc) {
+                                return soc.doubleValue() * ev.getBatteryCapacity();
+                            }
+                        }
+                        return ev.getInitialCharge();
+                    }
                 }
             }
+            return ev.getInitialCharge();
+        } finally {
+            tripAttributes.removeAttribute(TRIP_MARKER_ATTR);
         }
-        return Double.isNaN(soc) ? ev.getInitialCharge() : soc * ev.getBatteryCapacity();
     }
 
     private static void setPlannedArrivalSoc(Leg lastLeg, ElectricVehicleSpecification ev, double arrivalEnergy) {

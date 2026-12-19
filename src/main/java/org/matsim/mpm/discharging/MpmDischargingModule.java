@@ -140,9 +140,10 @@ public final class MpmDischargingModule extends AbstractModule {
                 this.addLinkSpeedCalculator().toInstance(new PowerLimitedLinkSpeedCalculator(calib,
                         (vehicleId, time) -> tripTrackerProvider.get().payloadAt(vehicleId, time)));
 
-                this.bind(DriveDischargingHandler.class).in(Singleton.class);
-                addMobsimScopeEventHandlerBinding().to(DriveDischargingHandler.class);
-                this.addQSimComponentBinding(EvModule.EV_COMPONENT).to(DriveDischargingHandler.class);
+                // Statt DriveDischargingHandler der Contrib: ohne deren Wettlauf bei sofortiger Weiterfahrt
+                this.bind(MpmDriveDischargingHandler.class).in(Singleton.class);
+                addMobsimScopeEventHandlerBinding().to(MpmDriveDischargingHandler.class);
+                this.addQSimComponentBinding(EvModule.EV_COMPONENT).to(MpmDriveDischargingHandler.class);
                 // event handlers are not qsim components
 
                 this.bind(IdleDischargingHandler.class).in(Singleton.class);
