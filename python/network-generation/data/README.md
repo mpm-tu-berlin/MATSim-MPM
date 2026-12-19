@@ -89,6 +89,16 @@ for five border nodes on bridges (A 60 Steinebrück, A 17 Breitenau, A 12 Frankf
 A 4 Görlitz, A 93 Kiefersfelden), where one carriageway carried the height of the valley
 floor (up to 79 m too low) and now has the height of the other carriageway.
 
+**Variant with truck speeds: `germany_network_200m_V8_osm20260101_clean_lkw_tempi.xml.gz`.**
+Same nodes, links and heights. `freespeed` and the link attribute `speedFactor` carry measured
+truck speeds per road class and speed limit instead of the general speed limit (project HoLa,
+11 battery-electric trucks, 598,000 km; preliminary values as of 2026-12-04). `freespeed` is the
+speed while rolling and drives the energy model, `speedFactor` is travel speed divided by
+rolling speed and only lengthens the travel time. On motorways with a limit of 100 km/h or more
+`freespeed` is 90 km/h, so each truck drives its own desired speed there. Written by
+`apply_truck_speeds.py`. All values and a check run are listed in
+`scenarios/BETs/germany_1pct_hola/README.md`. Regenerate the file whenever the base network changes.
+
 **Known limitation: missing road ends inside Germany.** About 13 km of main carriageways
 (1 km motorway, 4 km trunk, 9 km primary) are still removed, in short pieces of mostly
 less than 1 km for which no matching road end exists within 150 m.

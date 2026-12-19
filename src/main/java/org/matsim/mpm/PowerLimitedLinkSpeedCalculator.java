@@ -1,6 +1,7 @@
 package org.matsim.mpm;
 
 import org.matsim.api.core.v01.Coord;
+import org.matsim.api.core.v01.Id;
 import org.matsim.api.core.v01.network.Link;
 import org.matsim.api.core.v01.network.Node;
 import org.matsim.core.mobsim.qsim.qnetsimengine.QVehicle;
@@ -8,6 +9,10 @@ import org.matsim.core.mobsim.qsim.qnetsimengine.linkspeedcalculator.LinkSpeedCa
 import org.matsim.mpm.discharging.CalibrationParams;
 import org.matsim.mpm.discharging.TripPayload;
 import org.matsim.utils.objectattributes.attributable.Attributes;
+import org.matsim.vehicles.Vehicle;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Begrenzt die Fahrgeschwindigkeit auf einem Link auf die Fahrzeug-Höchstgeschwindigkeit
@@ -46,6 +51,15 @@ import org.matsim.utils.objectattributes.attributable.Attributes;
  * Der Kalibrierungsparameter tractionEfficiency aus CalibrationParams
  * skaliert die verfuegbare mechanische Leistung und ist damit direkt in
  * die leistungsbegrenzte Geschwindigkeit eingebunden.
+ *
+ * Rundungsausgleich: Die QSim rechnet je Link mit floor(L / v / dt) + 1 Zeitschritten.
+ * Bei dt = 1 s und 200-m-Links werden so alle Tempi von 81 bis 89 km/h zu 80 km/h.
+ * {@link #getMaximumVelocity} gibt deshalb nicht das Fahrtempo selbst zurück, sondern
+ * ein Tempo, mit dem die QSim die gewünschte Schrittzahl trifft. Der Rest, der beim
+ * Runden auf ganze Schritte bleibt, wird je Fahrzeug auf den nächsten Link übertragen.
+ * Die Fahrzeit weicht dadurch insgesamt um höchstens einen halben Zeitschritt ab,
+ * solange die Links länger sind als die Strecke eines halben Zeitschritts.
+ * Das Fahrtempo ohne Ausgleich liefert {@link #drivingSpeed}.
  */
 public final class PowerLimitedLinkSpeedCalculator implements LinkSpeedCalculator {
 
@@ -53,25 +67,69 @@ public final class PowerLimitedLinkSpeedCalculator implements LinkSpeedCalculato
     private static final double MAX_GRADE = 0.15;  // Maximale beruecksichtigte Steigung [-]
 
     private final CalibrationParams calib;
+    private final double timeStepSize;
     private final TripPayload.Lookup tripPayload;
 
-    public PowerLimitedLinkSpeedCalculator(CalibrationParams calib) {
-        this(calib, TripPayload.Lookup.NONE);
+    /** Stand des Rundungsausgleichs eines Fahrzeugs. */
+    private static final class Carry {
+        Id<Link> link;      // Link der letzten Berechnung
+        double speed;       // dafür zurückgegebenes Tempo
+        double excessSteps; // bisher zu viel gefahrene Zeit in Zeitschritten (negativ: zu wenig)
     }
 
-    /** @param tripPayload Zuladung der aktuellen Fahrt je Fahrzeug; NaN = payload des VehicleType */
-    public PowerLimitedLinkSpeedCalculator(CalibrationParams calib, TripPayload.Lookup tripPayload) {
+    // Die QSim ruft aus mehreren Threads auf, ein Fahrzeug aber nie gleichzeitig.
+    private final Map<Id<Vehicle>, Carry> carries = new ConcurrentHashMap<>();
+
+    /** @param timeStepSize Zeitschritt der QSim in Sekunden (qsim.timeStepSize) */
+    public PowerLimitedLinkSpeedCalculator(CalibrationParams calib, double timeStepSize) {
+        this(calib, timeStepSize, TripPayload.Lookup.NONE);
+    }
+
+    /**
+     * @param timeStepSize Zeitschritt der QSim in Sekunden (qsim.timeStepSize)
+     * @param tripPayload  Zuladung der aktuellen Fahrt je Fahrzeug; NaN = payload des VehicleType
+     */
+    public PowerLimitedLinkSpeedCalculator(CalibrationParams calib, double timeStepSize,
+                                           TripPayload.Lookup tripPayload) {
+        if (!(timeStepSize > 0.0)) {
+            throw new IllegalArgumentException("timeStepSize muss positiv sein, ist aber: " + timeStepSize);
+        }
         this.calib = calib;
+        this.timeStepSize = timeStepSize;
         this.tripPayload = tripPayload;
     }
 
+    /**
+     * Tempo für die QSim: das Fahrtempo aus {@link #drivingSpeed}, so verschoben, dass die
+     * QSim auf die Schrittzahl mit dem kleinsten aufgelaufenen Rundungsfehler kommt.
+     */
     @Override
     public double getMaximumVelocity(QVehicle vehicle, Link link, double time) {
-        return drivingSpeed(vehicle, link, time) * LinkSpeedFactor.of(link);
+        double speed = drivingSpeed(vehicle, link, time);
+        double length = link.getLength();
+        if (!(speed > 0.0) || !(length > 0.0)) return speed;
+
+        Carry carry = carries.computeIfAbsent(vehicle.getId(), id -> new Carry());
+        // Die QSim fragt je Linkeinfahrt einmal; weitere Aufrufe auf demselben Link
+        // (z. B. für Snapshots) dürfen den Übertrag nicht noch einmal verändern.
+        if (link.getId().equals(carry.link)) return carry.speed;
+
+        double exactSteps = length / speed / timeStepSize;
+        long steps = Math.max(1, Math.round(exactSteps - carry.excessSteps));
+        carry.excessSteps += steps - exactSteps;
+        carry.link = link.getId();
+        // floor(L / v / dt) + 1 = steps gilt für jedes v mit L / v / dt in [steps - 1, steps); Mitte wählen
+        carry.speed = length / ((steps - 0.5) * timeStepSize);
+        return carry.speed;
+    }
+
+    /** Fahrtempo auf dem Link: min(freespeed, maximumVelocity, Leistungsgrenze) * speedFactor. */
+    public double drivingSpeed(QVehicle vehicle, Link link, double time) {
+        return freeDrivingSpeed(vehicle, link, time) * LinkSpeedFactor.of(link);
     }
 
     /** Tempo bei freier Fahrt, ohne den Zeitfaktor des Links. */
-    private double drivingSpeed(QVehicle vehicle, Link link, double time) {
+    private double freeDrivingSpeed(QVehicle vehicle, Link link, double time) {
         double speedLimit = Math.min(link.getFreespeed(time), vehicle.getMaximumVelocity());
 
         // --- Fahrzeugparameter aus VehicleType-Attributen ---

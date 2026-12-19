@@ -138,6 +138,7 @@ public final class MpmDischargingModule extends AbstractModule {
                 // Multibinder registriert werden — das fruehere Controler-Binding
                 // (bind(LinkSpeedCalculator.class)) kam dort nie an (C2).
                 this.addLinkSpeedCalculator().toInstance(new PowerLimitedLinkSpeedCalculator(calib,
+                        getConfig().qsim().getTimeStepSize(),
                         (vehicleId, time) -> tripTrackerProvider.get().payloadAt(vehicleId, time)));
 
                 // Statt DriveDischargingHandler der Contrib: ohne deren Wettlauf bei sofortiger Weiterfahrt
