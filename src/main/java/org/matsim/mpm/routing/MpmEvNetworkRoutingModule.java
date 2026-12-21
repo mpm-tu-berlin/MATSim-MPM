@@ -110,6 +110,8 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     private static final double REST_DURATION = 11 * 60 * 60; // in seconds
     /** Mindestaufenthalt an einer Aktivitaet, der als taegliche Ruhezeit zaehlt (verkuerzte Ruhezeit, EU 561/2006). */
     private static final double MIN_DAILY_REST_AT_ACTIVITY = 9 * 60 * 60; // in seconds
+    /** Endet die Tageslenkzeit hoechstens so viel Lenkzeit nach der faelligen Pause, gleich Ruhezeit statt Pause. */
+    static final double REST_INSTEAD_OF_BREAK_WINDOW = 0.5 * 60 * 60; // in seconds
     private static final double CHARGING_OVERHEAD = 5 * 60; // seconds for plug/unplug/payment
     /** Planning-only charger used in {@code computeStops()} to approximate SoC after a timing break,
      *  limited by the vehicle's charging power like a real charger (see {@link #chargingPower}).
@@ -157,9 +159,16 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                     MAX_OVERALL_DRIVE_TIME_PER_DAY - today));
         }
 
-        /** true: der naechste Pflichtstopp ist eine Ruhezeit (die Tageslenkzeit endet zuerst). */
+        /**
+         * true: der naechste Pflichtstopp ist eine Ruhezeit. Das gilt, wenn die Tageslenkzeit zuerst endet,
+         * aber auch, wenn sie hoechstens {@link #REST_INSTEAD_OF_BREAK_WINDOW} nach der faelligen Pause endet:
+         * Dann nimmt der Fahrer an der Stelle der Pause gleich die Ruhezeit (sie zaehlt auch als Pause) statt
+         * 45 min Pause und kurz danach 11 h Ruhezeit. Die Ruhezeit kommt so bis zu 30 min Lenkzeit frueher;
+         * weil das Fenster kuerzer ist als die Pause, kommt der Lkw dadurch nie spaeter an.
+         */
         boolean restIsNext() {
-            return MAX_OVERALL_DRIVE_TIME_PER_DAY - today <= MAX_DRIVE_TIME_WITHOUT_BREAK - sinceBreak;
+            return MAX_OVERALL_DRIVE_TIME_PER_DAY - today
+                    <= MAX_DRIVE_TIME_WITHOUT_BREAK - sinceBreak + REST_INSTEAD_OF_BREAK_WINDOW;
         }
 
         void drive(double seconds) {
