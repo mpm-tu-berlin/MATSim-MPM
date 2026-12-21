@@ -133,6 +133,9 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
     public static final String PLANNED_ARRIVAL_TIME_ATTR = "plannedArrivalTime";
     public static final String DRIVING_TIME_SINCE_BREAK_ATTR = "drivingTimeSinceBreak";
     public static final String DRIVING_TIME_TODAY_ATTR = "drivingTimeToday";
+    /** Aktivitaets-Attribut (Boolean): der Aufenthalt ist andere Arbeit nach EU 561/2006, z. B.
+     *  Be- und Entladen, und zaehlt nie als Pause oder Ruhezeit, auch ab 45 min nicht. */
+    public static final String OTHER_WORK_ATTR = "otherWork";
 
     /**
      * Lenkzeit eines Fahrers (vereinfacht nach EU 561/2006): Lenkzeit seit der letzten Pause
@@ -1000,12 +1003,15 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
      * <p>Abfahrt: die Endzeit der Aktivitaet, frueherstens aber die geplante Ankunft der vorigen
      * Fahrt. Kommt der Lkw zu spaet, faehrt er in der QSim sofort weiter; so pflanzt sich die
      * Verspaetung (z. B. nach einer eingefuegten Ruhezeit) ueber die folgenden Fahrten fort.
+     * Aktivitaeten nur mit Dauer enden Dauer nach der geplanten Ankunft ({@link #plannedDeparture}).
      *
      * <p>Lenkzeit: Die geplante Zeit an der Aktivitaet zwischen den Fahrten ist die Abfahrt dieser
      * Fahrt minus die geplante Ankunft der vorigen. Mindestens {@value #MIN_DAILY_REST_AT_ACTIVITY} s zaehlen als taegliche
      * Ruhezeit (beide Lenkzeiten auf 0), mindestens {@value #BREAK_DURATION} s als Pause (nur die
      * Lenkzeit seit der Pause auf 0); kuerzere Aufenthalte (Be- und
      * Entladen ist nach EU 561/2006 andere Arbeit, keine Pause) unterbrechen die Lenkzeit nicht.
+     * Traegt die Startaktivitaet {@value #OTHER_WORK_ATTR} = true, unterbricht der Aufenthalt die
+     * Lenkzeit nie, auch ab 45 min nicht (z. B. ein Umschlag von vielen Pkw).
      *
      * <p>Der PlanRouter routet die Fahrten eines Plans in Reihenfolge, die vorige Fahrt traegt also
      * schon ihre neuen Attribute. Die Fahrt wird ueber die Reihenfolge im Plan gefunden, nicht
@@ -1013,38 +1019,77 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
      */
     private static TripStart tripStart(Person person, Attributes tripAttributes,
                                        ElectricVehicleSpecification ev, double departureTime) {
-        Leg previous = previousTripLastLeg(person, tripAttributes);
-        if (previous == null) return new TripStart(departureTime, ev.getInitialCharge(), new DriveClock(0.0, 0.0));
-        var attrs = previous.getAttributes();
+        PreviousTrip prev = previousTrip(person, tripAttributes);
+        if (prev == null) return new TripStart(departureTime, ev.getInitialCharge(), new DriveClock(0.0, 0.0));
+        var attrs = prev.lastLeg().getAttributes();
 
         double energy = attrs.getAttribute(PLANNED_ARRIVAL_SOC_ATTR) instanceof Number soc
                 ? soc.doubleValue() * ev.getBatteryCapacity() : ev.getInitialCharge();
         if (!(attrs.getAttribute(PLANNED_ARRIVAL_TIME_ATTR) instanceof Number arrival)) {
             return new TripStart(departureTime, energy, new DriveClock(0.0, 0.0));
         }
-        double departure = Math.max(departureTime, arrival.doubleValue());
+        double departure = plannedDeparture(prev.origin(), departureTime, arrival.doubleValue());
         DriveClock clock = new DriveClock(
                 attrs.getAttribute(DRIVING_TIME_SINCE_BREAK_ATTR) instanceof Number b ? b.doubleValue() : 0.0,
                 attrs.getAttribute(DRIVING_TIME_TODAY_ATTR) instanceof Number d ? d.doubleValue() : 0.0);
 
-        double stay = departure - arrival.doubleValue();
+        stayAtActivity(clock, departure - arrival.doubleValue(), isOtherWork(prev.origin()));
+        return new TripStart(departure, energy, clock);
+    }
+
+    /**
+     * Aufenthalt an einer Aktivitaet zwischen zwei Fahrten auf die Lenkzeit anrechnen: ab
+     * {@value #MIN_DAILY_REST_AT_ACTIVITY} s Ruhezeit (neuer Tag), ab {@value #BREAK_DURATION} s Pause
+     * (die Tageslenkzeit laeuft weiter), kuerzer nichts. Ist der Aufenthalt andere Arbeit
+     * ({@value #OTHER_WORK_ATTR}), unterbricht er die Lenkzeit nie, egal wie lang.
+     */
+    static void stayAtActivity(DriveClock clock, double stay, boolean otherWork) {
+        if (otherWork) return;       // Be-/Entladen: andere Arbeit, keine Pause
         if (stay >= MIN_DAILY_REST_AT_ACTIVITY) {
             clock.stop("Rest");      // Ruhezeit: neuer Tag
         } else if (stay >= BREAK_DURATION) {
             clock.stop("Timing");    // Pause: die Tageslenkzeit laeuft weiter
         }
-        return new TripStart(departure, energy, clock);
+    }
+
+    /** true, wenn die Aktivitaet {@value #OTHER_WORK_ATTR} = true traegt (Boolean oder Text). */
+    static boolean isOtherWork(Activity activity) {
+        if (activity == null) return false;
+        Object v = activity.getAttributes().getAttribute(OTHER_WORK_ATTR);
+        return Boolean.TRUE.equals(v) || (v instanceof String s && Boolean.parseBoolean(s.trim()));
     }
 
     /**
+     * Geplante Abfahrt an der Startaktivitaet einer Fahrt, wenn die vorige Fahrt dort zur Zeit
+     * plannedArrival ankommt; wie die QSim mit activityDurationInterpretation tryEndTimeThenDuration.
+     *
+     * <p>Mit Endzeit: die Endzeit (routerDeparture), frueherstens die Ankunft; ein verspaeteter Lkw
+     * faehrt sofort weiter. Nur mit Dauer (z. B. Umschlag mit max_dur): Ankunft plus Dauer. Die
+     * Abfahrtszeit des PlanRouters taugt dafuer nicht, er rechnet ab der letzten Endzeit ohne die
+     * eingefuegten Pausen und Ruhezeiten; der Aufenthalt fehlte sonst bei verspaeteten Lkw in der
+     * Planung, die Ankuenfte lagen zu frueh und Standzeiten an der naechsten Endzeit zaehlten als
+     * Pause, die es in der QSim nicht gibt.
+     */
+    static double plannedDeparture(Activity origin, double routerDeparture, double plannedArrival) {
+        if (origin != null && origin.getEndTime().isUndefined() && origin.getMaximumDuration().isDefined()) {
+            return plannedArrival + origin.getMaximumDuration().seconds();
+        }
+        return Math.max(routerDeparture, plannedArrival);
+    }
+
+    /** Startaktivitaet dieser Fahrt und letztes Leg der vorigen. */
+    private record PreviousTrip(Activity origin, Leg lastLeg) {}
+
+    /**
      * Letztes Leg der vorigen Fahrt im Plan, also das letzte Leg mit
-     * {@value #PLANNED_ARRIVAL_SOC_ATTR} vor der Startaktivitaet dieser Fahrt; null fuer die erste.
+     * {@value #PLANNED_ARRIVAL_SOC_ATTR} vor der Startaktivitaet dieser Fahrt, mit dieser
+     * Startaktivitaet; null fuer die erste.
      *
      * <p>Die Trip-Attribute sind die Attribute der Startaktivitaet. Fuer Aktivitaeten ohne Attribute
      * liefert MATSim aber bei jedem Aufruf ein neues Objekt, ein Vergleich der Objekte findet sie
      * nicht. Deshalb kurz eine Marke setzen, die Aktivitaet daran erkennen und die Marke entfernen.
      */
-    private static Leg previousTripLastLeg(Person person, Attributes tripAttributes) {
+    private static PreviousTrip previousTrip(Person person, Attributes tripAttributes) {
         if (person == null || tripAttributes == null) return null;
         String marker = "trip-" + TRIP_MARKER_COUNTER.incrementAndGet();
         tripAttributes.putAttribute(TRIP_MARKER_ATTR, marker);
@@ -1058,7 +1103,7 @@ final class MpmEvNetworkRoutingModule implements RoutingModule {
                         for (int j = i - 1; j >= 0; j--) {
                             if (elements.get(j) instanceof Leg leg
                                     && leg.getAttributes().getAttribute(PLANNED_ARRIVAL_SOC_ATTR) != null) {
-                                return leg;
+                                return new PreviousTrip(origin, leg);
                             }
                         }
                         return null;
